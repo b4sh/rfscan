@@ -11,7 +11,9 @@
 //!   samples, measure. When a window has a non-excluded channel above the threshold, the
 //!   scanner stops on the strongest one (Locked).
 //! - Locked and Hang: the tuner stays at the LO where the signal was detected or confirmed, and
-//!   measures that channel in consecutive sample blocks without retuning.
+//!   measures that channel in consecutive sample blocks without retuning. In Locked the channel
+//!   power of each block comes from the DSP thread (its channel filter output), and the scanner
+//!   computes a block spectrum only for the noise floor, once a second.
 //! - Hang: the pause is counted from the drop below the threshold with hysteresis. After the
 //!   pause scanning resumes from the next window.
 //!
@@ -35,7 +37,7 @@ use num_complex::Complex;
 
 use crate::activity::{ActivityLog, format_mhz};
 use crate::bench::{StreamCounters, consume};
-use crate::demod::{Ctrl, Report};
+use crate::demod::{ChannelLevel, Ctrl, Report};
 use crate::detector::Detector;
 use crate::device::{IqBuffer, ReadOutcome, SdrError, SdrSource};
 use crate::digi_tcp::{DigiEvent, DigiServer};
@@ -62,6 +64,12 @@ pub const EXIT_HOLD: Duration = Duration::from_millis(30);
 /// Without it a single measurement spike with a signal at the threshold returned to Locked for
 /// ~1 ms, restarted the pause and kept the scanner on the channel without audible audio.
 pub const RETURN_HOLD: Duration = EXIT_HOLD;
+/// In the Locked state the channel power comes from the DSP thread (`ChannelLevel`), and the scanner
+/// computes the spectrum of a block only for the noise floor, this often.
+const FLOOR_INTERVAL: Duration = Duration::from_secs(1);
+/// Without a level from the DSP thread for this long (it cannot keep up, or the measurement
+/// width does not fit its chain) the scanner measures every block itself, as in the Hang state.
+const LEVEL_TIMEOUT: Duration = Duration::from_millis(100);
 /// How often to save the activity log if it changed.
 const ACTIVITY_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// This many stream overflows within `OVERFLOW_PERIOD` mean the receiver keeps dropping
@@ -129,6 +137,37 @@ struct Lock {
     below: Option<(Instant, u64)>,
     /// In Hang: start of a continuous signal above the entry threshold (return confirmation).
     above: Option<Instant>,
+    /// The last channel power and noise floor (dBFS); in Locked the floor is measured again at
+    /// `floor_at`.
+    power_db: f32,
+    floor_db: f32,
+    floor_at: Instant,
+    /// In Locked: when the last level came from the DSP thread (or the lock started).
+    level_at: Instant,
+}
+
+impl Lock {
+    /// A channel measurement in the Locked state: the power and the stream position of the
+    /// measured samples (the start of the tail if the signal is gone).
+    fn observe(&mut self, cfg: &ScanConfig, power_db: f32, at: u64, now: Instant) {
+        self.power_db = power_db;
+        let snr = power_db - self.floor_db;
+        if cfg.below_exit(power_db, snr) {
+            self.below.get_or_insert((now, at));
+        } else {
+            self.below = None;
+            self.peak_rssi = self.peak_rssi.max(power_db);
+            self.peak_snr = self.peak_snr.max(snr);
+        }
+    }
+
+    /// (Re)entering the Locked state with the measurement that caused it.
+    fn enter(&mut self, power_db: f32, floor_db: f32, now: Instant) {
+        self.power_db = power_db;
+        self.floor_db = floor_db;
+        self.floor_at = now + FLOOR_INTERVAL;
+        self.level_at = now;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -180,10 +219,14 @@ pub struct AudioLink {
     ctrl: Sender<Ctrl>,
     iq: rtrb::Producer<Complex<f32>>,
     reports: Receiver<Report>,
+    /// The channel power of the current activity, measured by the DSP thread.
+    levels: Receiver<ChannelLevel>,
     underruns: Arc<AtomicU64>,
     pushed: u64,
     iq_dropped: u64,
     last: Option<Report>,
+    /// Start messages sent (the DSP thread numbers the activities the same way).
+    activity: u64,
 }
 
 impl AudioLink {
@@ -191,27 +234,42 @@ impl AudioLink {
         ctrl: Sender<Ctrl>,
         iq: rtrb::Producer<Complex<f32>>,
         reports: Receiver<Report>,
+        levels: Receiver<ChannelLevel>,
         underruns: Arc<AtomicU64>,
     ) -> Self {
         AudioLink {
             ctrl,
             iq,
             reports,
+            levels,
             underruns,
             pushed: 0,
             iq_dropped: 0,
             last: None,
+            activity: 0,
         }
     }
 
     fn start(&mut self, lock: &Lock) {
+        self.activity += 1;
         let _ = self.ctrl.send(Ctrl::Start {
             at: self.pushed,
             freq: lock.freq,
             offset_hz: lock.offset_hz,
             mode: lock.mode,
             bw: lock.demod_bw,
+            meas_bw: lock.bw,
         });
+    }
+
+    /// The next level of the current activity; levels of an ended one are dropped.
+    fn level(&mut self) -> Option<ChannelLevel> {
+        while let Ok(l) = self.levels.try_recv() {
+            if l.activity == self.activity {
+                return Some(l);
+            }
+        }
+        None
     }
 
     /// Position in the sample stream (number of samples pushed).
@@ -1084,6 +1142,10 @@ pub fn run(
                                     peak_snr: snr,
                                     below: None,
                                     above: None,
+                                    power_db,
+                                    floor_db,
+                                    floor_at: now + FLOOR_INTERVAL,
+                                    level_at: now,
                                 };
                                 if let Ok(mut log) = activity.lock() {
                                     log.hit(lock.freq, lock.mode);
@@ -1143,16 +1205,27 @@ pub fn run(
                 if let Some(a) = audio.as_deref_mut() {
                     a.push(&iq);
                 }
-                let (power_db, floor_db) = detector.measure_channel(&iq, lock.offset_hz, lock.bw);
-                let snr = power_db - floor_db;
                 let now = Instant::now();
-                if cfg.below_exit(power_db, snr) {
-                    lock.below.get_or_insert((now, block_start));
-                } else {
-                    lock.below = None;
-                    lock.peak_rssi = lock.peak_rssi.max(power_db);
-                    lock.peak_snr = lock.peak_snr.max(snr);
+                // The DSP thread measures the channel on its filter output; the spectrum of a
+                // block is needed only for the noise floor, or for everything without levels.
+                let levels = audio.is_some() && now - lock.level_at < LEVEL_TIMEOUT;
+                if !levels || now >= lock.floor_at {
+                    let (power_db, floor_db) =
+                        detector.measure_channel(&iq, lock.offset_hz, lock.bw);
+                    lock.floor_db = floor_db;
+                    lock.floor_at = now + FLOOR_INTERVAL;
+                    if !levels {
+                        lock.observe(&cfg, power_db, block_start, now);
+                    }
                 }
+                if let Some(a) = audio.as_deref_mut() {
+                    while let Some(l) = a.level() {
+                        lock.level_at = now;
+                        lock.observe(&cfg, l.power_db, l.start, now);
+                    }
+                }
+                let (power_db, floor_db) = (lock.power_db, lock.floor_db);
+                let snr = power_db - floor_db;
                 // Digi: the gaps between TDMA bursts must not end the lock. Its tail is not
                 // cut from the audio, so the longer hold does not delay the stream.
                 let hold = if lock.mode == Modulation::Digi {
@@ -1241,6 +1314,7 @@ pub fn run(
                         ChTag(lock.freq, plan.channels[lock.channel].raster25)
                     );
                     report_at = now + LOCKED_REPORT_INTERVAL;
+                    lock.enter(power_db, floor_db, now);
                     if let Some(a) = audio.as_deref_mut() {
                         a.start(&lock);
                     }
@@ -1581,6 +1655,8 @@ mod scan_list_tests {
         seed: u32,
         /// Carriers: frequency (Hz) and amplitude.
         tx: Vec<(f64, f32)>,
+        /// The carriers are on only while this is true.
+        gate: Arc<AtomicBool>,
         tunes: Arc<Mutex<Vec<u64>>>,
     }
 
@@ -1592,6 +1668,7 @@ mod scan_list_tests {
                 n: 0,
                 seed: 1,
                 tx,
+                gate: Arc::new(AtomicBool::new(true)),
                 tunes: tunes.clone(),
             };
             (m, tunes)
@@ -1652,13 +1729,14 @@ mod scan_list_tests {
                 return Ok(ReadOutcome::Timeout);
             };
             let n = max.min(b.len());
+            let on = self.gate.load(Ordering::Relaxed);
             for s in b.iter_mut().take(n) {
                 let t = self.n as f64 / RATE;
                 let mut x = Complex::new(self.noise(), self.noise());
                 for &(f, a) in self
                     .tx
                     .iter()
-                    .filter(|(f, _)| (f - self.lo).abs() < RATE / 2.0)
+                    .filter(|(f, _)| on && (f - self.lo).abs() < RATE / 2.0)
                 {
                     let ph = (std::f64::consts::TAU * (f - self.lo) * t)
                         .rem_euclid(std::f64::consts::TAU);
@@ -1724,6 +1802,27 @@ mod scan_list_tests {
         tag: &str,
         drive: impl FnOnce(&Run, &crate::scan_list::SharedScanList),
     ) {
+        run_scanner_with(
+            plan,
+            list,
+            mock,
+            tag,
+            Duration::from_millis(50),
+            None,
+            drive,
+        );
+    }
+
+    /// `run_scanner` with the pause and the link to a DSP thread.
+    fn run_scanner_with(
+        plan: &ScanPlan,
+        list: ScanList,
+        mock: Mock,
+        tag: &str,
+        pause: Duration,
+        audio: Option<&mut AudioLink>,
+        drive: impl FnOnce(&Run, &crate::scan_list::SharedScanList),
+    ) {
         let list = Arc::new(Mutex::new(list));
         let dir = std::env::temp_dir().join(format!("rfscan-scan-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1748,7 +1847,7 @@ mod scan_list_tests {
             squelch_snr: 10.0,
             squelch_abs: None,
             hysteresis: 3.0,
-            pause: Duration::from_millis(50),
+            pause,
             digi_hold: Duration::from_millis(120),
             duration: Some(Duration::from_secs(5)),
             confirm: false,
@@ -1776,7 +1875,7 @@ mod scan_list_tests {
                     &mut det,
                     &scan_cfg,
                     Session {
-                        audio: None,
+                        audio,
                         activity: &activity,
                         activity_path: &activity_path,
                         stop: &stop,
@@ -2005,5 +2104,184 @@ mod scan_list_tests {
         ctl.set_off(&plan, list.off_mask(n));
         assert!(!ctl.mask[10] && ctl.mask[3]);
         assert_eq!(masked(&ctl), 1);
+    }
+
+    /// What the stand-in DSP thread saw: the Stop messages (activity, `tail_from`) and, per
+    /// activity, the start of the first block it measured with the carrier off.
+    #[derive(Default)]
+    struct FakeDsp {
+        stops: Vec<(u64, u64)>,
+        first_off: Vec<(u64, u64)>,
+    }
+
+    /// A stand-in for the DSP thread (the real chain is tested in `demod`): it consumes the
+    /// samples and the messages like the real one and sends a level per block, -20 dBFS with the
+    /// carrier on and -90 dBFS with it off. With `mute` it sends nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn fake_dsp(
+        ctrl: Receiver<Ctrl>,
+        mut iq: rtrb::Consumer<Complex<f32>>,
+        levels: Sender<ChannelLevel>,
+        gate: Arc<AtomicBool>,
+        mute: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        seen: Arc<Mutex<FakeDsp>>,
+        block: u64,
+    ) -> std::thread::JoinHandle<()> {
+        let at = |m: &Ctrl| match *m {
+            Ctrl::Start { at, .. } | Ctrl::Stop { at, .. } => at,
+        };
+        std::thread::spawn(move || {
+            let mut queue = std::collections::VecDeque::new();
+            let (mut consumed, mut activity, mut active, mut off_seen) = (0u64, 0u64, false, false);
+            while !done.load(Ordering::Relaxed) {
+                queue.extend(ctrl.try_iter());
+                let limit = queue.front().map_or(u64::MAX, at);
+                let take = (iq.slots() as u64).min(limit - consumed) as usize;
+                if take > 0 {
+                    if let Ok(chunk) = iq.read_chunk(take) {
+                        chunk.commit_all();
+                    }
+                    let end = consumed + take as u64;
+                    if active && !mute.load(Ordering::Relaxed) {
+                        let on = gate.load(Ordering::Relaxed);
+                        for b in consumed / block + 1..=end / block {
+                            let start = (b - 1) * block;
+                            if !on && !off_seen {
+                                off_seen = true;
+                                seen.lock().unwrap().first_off.push((activity, start));
+                            }
+                            let power_db = if on { -20.0 } else { -90.0 };
+                            let _ = levels.send(ChannelLevel {
+                                activity,
+                                start,
+                                power_db,
+                            });
+                        }
+                    }
+                    consumed = end;
+                    continue;
+                }
+                match queue.front().copied() {
+                    Some(m) if consumed == at(&m) => {
+                        queue.pop_front();
+                        match m {
+                            Ctrl::Start { .. } => {
+                                activity += 1;
+                                active = true;
+                                off_seen = false;
+                            }
+                            Ctrl::Stop { tail_from, .. } => {
+                                active = false;
+                                seen.lock().unwrap().stops.push((activity, tail_from));
+                            }
+                        }
+                    }
+                    _ => std::thread::sleep(Duration::from_micros(100)),
+                }
+            }
+        })
+    }
+
+    /// In the Locked state the scanner takes the channel power from the DSP thread: it shows
+    /// it, goes to Hang when it drops, with the tail from the first block measured without the
+    /// carrier, comes back during the pause with a new activity, and without levels from the
+    /// DSP thread it measures the blocks itself.
+    #[test]
+    fn locked_uses_dsp_levels() {
+        let (ranges, plan) = session();
+        let list = ScanList::ranges(&ranges, &plan, None);
+        let (mock, _) = Mock::new(vec![(144_300_000.0, 0.05)]);
+        let gate = mock.gate.clone();
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+        let (_report_tx, report_rx) = crossbeam_channel::bounded(64);
+        let (level_tx, level_rx) = crossbeam_channel::unbounded();
+        let (iq_tx, iq_rx) = rtrb::RingBuffer::new(1 << 22);
+        let mut link = AudioLink::new(
+            ctrl_tx,
+            iq_tx,
+            report_rx,
+            level_rx,
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mute = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(FakeDsp::default()));
+        let fake = fake_dsp(
+            ctrl_rx,
+            iq_rx,
+            level_tx,
+            gate.clone(),
+            mute.clone(),
+            done.clone(),
+            seen.clone(),
+            1024,
+        );
+        let lock = |e: &UiEvent, hang: bool, rssi: Option<f32>| {
+            matches!(e, UiEvent::Lock(l) if l.freq == 144_300_000
+                && l.hang.is_some() == hang
+                && rssi.is_none_or(|r| l.rssi_db == r))
+        };
+        run_scanner_with(
+            &plan,
+            list,
+            mock,
+            "levels",
+            Duration::from_secs(2),
+            Some(&mut link),
+            |run, _| {
+                // The power shown is the level of the DSP thread, not the spectrum (-26 dBFS).
+                wait_for(run, |e| lock(e, false, Some(-20.0)));
+                gate.store(false, Ordering::Relaxed);
+                wait_for(run, |e| lock(e, true, None));
+                // Back during the pause: Locked again, with the levels of the new activity.
+                gate.store(true, Ordering::Relaxed);
+                wait_for(run, |e| lock(e, false, Some(-20.0)));
+                // No levels: after the timeout the scanner measures every block itself.
+                mute.store(true, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(200));
+                wait_for(run, |e| lock(e, false, None));
+                gate.store(false, Ordering::Relaxed);
+                wait_for(run, |e| lock(e, true, None));
+            },
+        );
+        done.store(true, Ordering::Relaxed);
+        fake.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.stops.len(), 2, "{:?}", seen.stops);
+        let first_off = seen.first_off.iter().find(|f| f.0 == 1).unwrap().1;
+        assert_eq!(seen.stops[0], (1, first_off));
+        // Measured by the scanner: the tail starts at a block it pushed.
+        assert_eq!(seen.stops[1].0, 2);
+        assert_eq!(seen.stops[1].1 % 1024, 0);
+    }
+
+    /// Levels of an ended activity (late in the channel) are dropped.
+    #[test]
+    fn levels_of_an_ended_activity_are_ignored() {
+        let (ctrl_tx, _ctrl_rx) = crossbeam_channel::unbounded();
+        let (_report_tx, report_rx) = crossbeam_channel::bounded(1);
+        let (level_tx, level_rx) = crossbeam_channel::unbounded();
+        let (iq_tx, _iq_rx) = rtrb::RingBuffer::new(16);
+        let mut link = AudioLink::new(
+            ctrl_tx,
+            iq_tx,
+            report_rx,
+            level_rx,
+            Arc::new(AtomicU64::new(0)),
+        );
+        link.activity = 2;
+        for (activity, start) in [(1, 0), (1, 1024), (2, 2048), (1, 4096), (2, 3072)] {
+            level_tx
+                .send(ChannelLevel {
+                    activity,
+                    start,
+                    power_db: -30.0,
+                })
+                .unwrap();
+        }
+        assert_eq!(link.level().map(|l| l.start), Some(2048));
+        assert_eq!(link.level().map(|l| l.start), Some(3072));
+        assert_eq!(link.level(), None);
     }
 }

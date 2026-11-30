@@ -14,6 +14,12 @@
 //! The scanner and the DSP thread exchange samples through a lock-free ring buffer, and the
 //! Start/Stop messages carry a position in the sample stream, so the DSP thread knows exactly
 //! at which sample an activity starts and ends. The scanner never waits for the DSP thread.
+//! The DSP thread also measures the channel power of every scanner block (`ChannelLevel`), so
+//! the scanner does not compute a spectrum of every block while it listens.
+//!
+//! The channelizer works on blocks: the DC removal and the NCO over a block, then each
+//! decimation stage computes only its output samples, several at once, as dot products the
+//! compiler vectorizes.
 
 pub mod am;
 pub mod fm;
@@ -43,6 +49,16 @@ const BLACKMAN_WIDTH: f64 = 5.5;
 const MAX_TAPS: usize = 2047;
 /// Report to the scanner every this many seconds of audio.
 const REPORT_EVERY_S: f64 = 0.5;
+/// Input samples the channelizer processes at once (also the length of the NCO table).
+const BLOCK: usize = 1024;
+/// Independent partial sums in a FIR dot product (re and im interleaved): enough for the
+/// compiler to fill several SIMD registers (NEON, SSE/AVX).
+const LANES: usize = 16;
+/// Decimator outputs computed together (see `dot_many`).
+const OUTPUTS: usize = 4;
+/// With nothing to demodulate the DSP thread waits this long for a message at a time (only to
+/// discard samples left without an activity).
+const IDLE_WAIT: Duration = Duration::from_millis(100);
 
 /// FIR low-pass filter (Blackman window), `cutoff` as a fraction of the input rate.
 fn lowpass(cutoff: f64, transition: f64) -> Vec<f32> {
@@ -65,54 +81,148 @@ fn lowpass(cutoff: f64, transition: f64) -> Vec<f32> {
     taps.iter().map(|&t| (t / sum) as f32).collect()
 }
 
-/// FIR decimator (factor 1 = filter only). History in a double buffer, so the sample window is
-/// always a contiguous slice. No allocation in `push`.
+/// FIR decimator (factor 1 = filter only) over blocks of samples stored as interleaved re, im
+/// pairs. The history and the new block are one linear buffer, so every output is a dot
+/// product over a contiguous slice, and only the outputs kept by the decimation are computed.
+/// No allocation after `new`.
 struct Decimator {
+    /// The taps in reverse order, each twice (for re and im), padded with zeros to a multiple of
+    /// `LANES`.
     taps: Vec<f32>,
-    hist: Vec<Complex<f32>>,
-    pos: usize,
+    /// Filter length (taps).
+    len: usize,
     factor: usize,
+    /// Input samples since the last output.
     phase: usize,
+    /// `len - 1` history samples, then the new block, then room for the padded taps.
+    buf: Vec<f32>,
 }
 
 impl Decimator {
-    fn new(taps: Vec<f32>, factor: usize) -> Self {
-        let n = taps.len();
+    fn new(taps: &[f32], factor: usize) -> Self {
+        let len = taps.len();
+        let padded = (2 * len).div_ceil(LANES) * LANES;
+        let mut rev = vec![0.0; padded];
+        for (i, &t) in taps.iter().rev().enumerate() {
+            rev[2 * i] = t;
+            rev[2 * i + 1] = t;
+        }
         Decimator {
-            taps,
-            hist: vec![Complex::new(0.0, 0.0); 2 * n],
-            pos: 0,
+            taps: rev,
+            len,
             factor,
             phase: 0,
+            buf: vec![0.0; 2 * (len - 1 + BLOCK) + padded],
         }
     }
 
     fn reset(&mut self) {
-        self.hist.fill(Complex::new(0.0, 0.0));
-        self.pos = 0;
+        self.buf.fill(0.0);
         self.phase = 0;
     }
 
-    fn push(&mut self, x: Complex<f32>) -> Option<Complex<f32>> {
-        let n = self.taps.len();
-        self.hist[self.pos] = x;
-        self.hist[self.pos + n] = x;
-        self.pos = (self.pos + 1) % n;
-        self.phase += 1;
-        if self.phase < self.factor {
-            return None;
+    /// Group delay in input samples.
+    fn delay(&self) -> f64 {
+        (self.len - 1) as f64 / 2.0
+    }
+
+    /// Filters `input` (interleaved, at most `BLOCK` samples) and writes the outputs to `out`
+    /// (interleaved). Returns the number of output samples.
+    fn process(&mut self, input: &[f32], out: &mut [f32]) -> usize {
+        let hist = 2 * (self.len - 1);
+        let n = input.len() / 2;
+        self.buf[hist..hist + input.len()].copy_from_slice(input);
+        let mut produced = 0;
+        // The new sample that completes the next output, then every `factor`-th one. The window
+        // of new sample `j` starts at sample `j` of the buffer (history included).
+        let mut j = self.factor - 1 - self.phase;
+        while j + (OUTPUTS - 1) * self.factor < n {
+            let sums = dot_many(&self.taps, &self.buf[2 * j..], 2 * self.factor);
+            for (re, im) in sums {
+                out[2 * produced] = re;
+                out[2 * produced + 1] = im;
+                produced += 1;
+            }
+            j += OUTPUTS * self.factor;
         }
-        self.phase = 0;
-        // Window: the oldest sample at position `pos`, the newest at `pos + n - 1`.
-        let window = &self.hist[self.pos..self.pos + n];
-        let mut acc = Complex::new(0.0f32, 0.0);
-        for (s, &t) in window.iter().zip(self.taps.iter().rev()) {
-            acc += s * t;
+        while j < n {
+            let (re, im) = dot(&self.taps, &self.buf[2 * j..2 * j + self.taps.len()]);
+            out[2 * produced] = re;
+            out[2 * produced + 1] = im;
+            produced += 1;
+            j += self.factor;
         }
-        Some(acc)
+        self.phase = (self.phase + n) % self.factor;
+        self.buf.copy_within(input.len()..input.len() + hist, 0);
+        produced
     }
 }
 
+/// Dot product of the interleaved taps and samples (equal lengths, a multiple of `LANES`):
+/// independent partial sums, so the compiler vectorizes it. Returns (re, im).
+fn dot(taps: &[f32], x: &[f32]) -> (f32, f32) {
+    let mut acc = [0.0f32; LANES];
+    let (t, _) = taps.as_chunks::<LANES>();
+    let (s, _) = x.as_chunks::<LANES>();
+    for (t, s) in t.iter().zip(s) {
+        for i in 0..LANES {
+            acc[i] = mac(acc[i], t[i], s[i]);
+        }
+    }
+    reduce(&acc)
+}
+
+/// `OUTPUTS` dot products of the taps with windows `stride` floats apart, the first at the
+/// start of `x`: independent sums, so the pipeline is not waiting for one chain of additions.
+fn dot_many(taps: &[f32], x: &[f32], stride: usize) -> [(f32, f32); OUTPUTS] {
+    let n = taps.len();
+    let window = |k: usize| x.get(k * stride..k * stride + n).unwrap_or(&[]);
+    let (t, _) = taps.as_chunks::<LANES>();
+    let (x0, _) = window(0).as_chunks::<LANES>();
+    let (x1, _) = window(1).as_chunks::<LANES>();
+    let (x2, _) = window(2).as_chunks::<LANES>();
+    let (x3, _) = window(3).as_chunks::<LANES>();
+    // Separate locals (not an array indexed by the output), so they stay in registers.
+    let (mut a0, mut a1, mut a2, mut a3) =
+        ([0.0f32; LANES], [0.0; LANES], [0.0; LANES], [0.0; LANES]);
+    for ((((t, s0), s1), s2), s3) in t.iter().zip(x0).zip(x1).zip(x2).zip(x3) {
+        for i in 0..LANES {
+            a0[i] = mac(a0[i], t[i], s0[i]);
+            a1[i] = mac(a1[i], t[i], s1[i]);
+            a2[i] = mac(a2[i], t[i], s2[i]);
+            a3[i] = mac(a3[i], t[i], s3[i]);
+        }
+    }
+    [reduce(&a0), reduce(&a1), reduce(&a2), reduce(&a3)]
+}
+
+/// The partial sums of a dot product summed as a tree of vector additions; re and im are in
+/// the even and odd lanes.
+fn reduce(acc: &[f32; LANES]) -> (f32, f32) {
+    let mut v = *acc;
+    let mut width = LANES;
+    while width > 2 {
+        width /= 2;
+        for i in 0..width {
+            v[i] += v[i + width];
+        }
+    }
+    (v[0], v[1])
+}
+
+/// `acc + t·s`, as one fused instruction where the processor has it (always on 64-bit ARM,
+/// on x86 only when the build enables FMA; there `mul_add` without it is a slow library call).
+#[inline(always)]
+fn mac(acc: f32, t: f32, s: f32) -> f32 {
+    #[cfg(any(target_arch = "aarch64", target_feature = "fma"))]
+    {
+        t.mul_add(s, acc)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
+    {
+        acc + t * s
+    }
+}
 /// Prime factorization (ascending): successive decimation stages.
 fn factors(mut d: usize) -> Vec<usize> {
     let mut out = Vec::new();
@@ -127,24 +237,45 @@ fn factors(mut d: usize) -> Vec<usize> {
     out
 }
 
-/// Channel extraction: NCO, multi-stage decimation and channel filter.
+/// Channel extraction: NCO, multi-stage decimation and channel filter, in blocks of `BLOCK`
+/// input samples. Also measures the channel power for the scanner (see `take_level`).
 struct Channelizer {
     dc: Complex<f32>,
+    /// NCO phasor at the start of the next block and its step per sample.
     nco: Complex<f64>,
-    nco_step: Complex<f64>,
-    nco_count: u32,
+    step: Complex<f64>,
+    /// `step^k` for `k < BLOCK` (the phase inside a block) and `step^BLOCK`.
+    table: Vec<Complex<f32>>,
+    step_block: Complex<f64>,
     stages: Vec<Decimator>,
     channel: Decimator,
+    /// Measurement filter when the measured width differs from the channel filter width
+    /// (`None`: the channel filter output is measured).
+    meas: Option<Decimator>,
+    /// Whether the channel power is measured at all (the measured width fits the chain).
+    measures: bool,
     rate: f64,
     /// Warm-up after start (in output samples): the time to fill the history of all filters.
     /// Until then the output ramps up from zero and does not reach the demodulator (AM impulse,
     /// click).
     warmup: usize,
     skip: usize,
+    meas_warmup: usize,
+    meas_skip: usize,
+    meas_sum: f64,
+    meas_count: usize,
+    /// Delay from the input to the measured output (input samples).
+    meas_delay: u64,
+    /// Scratch blocks (interleaved re, im).
+    a: Vec<f32>,
+    b: Vec<f32>,
+    c: Vec<f32>,
 }
 
 impl Channelizer {
-    fn new(fs: f64, bw: f64) -> Result<Self, String> {
+    /// `bw`: the channel filter (demodulator) width; `meas_bw`: the width of the power
+    /// measurement (the detection width of the channel).
+    fn new(fs: f64, bw: f64, meas_bw: f64) -> Result<Self, String> {
         let total = (fs / MIN_CHANNEL_RATE).floor() as usize;
         if total < 1 {
             return Err(format!(
@@ -159,68 +290,177 @@ impl Channelizer {
                 bw / 1e3
             ));
         }
+        let meas_pass = meas_bw / 2.0;
+        let meas_fits = rate - 2.0 * meas_pass > 0.0;
+        // The decimation protects the wider of the two bands from aliases.
+        let protect = if meas_fits { pass.max(meas_pass) } else { pass };
         let mut stages = Vec::new();
         let mut fs_in = fs;
         let mut fill_s = 0.0;
+        let mut delay = 0.0;
+        let mut step_in = 1.0;
         for m in factors(total) {
             let fs_out = fs_in / m as f64;
             // Protects the channel band from aliases: stopband from fs_out - bw/2.
-            let transition = (fs_out - 2.0 * pass) / fs_in;
+            let transition = (fs_out - 2.0 * protect) / fs_in;
             let cutoff = fs_out / 2.0 / fs_in;
             let taps = lowpass(cutoff, transition);
             fill_s += taps.len() as f64 / fs_in;
-            stages.push(Decimator::new(taps, m));
+            let d = Decimator::new(&taps, m);
+            delay += d.delay() * step_in;
+            step_in *= m as f64;
+            stages.push(d);
             fs_in = fs_out;
         }
         let channel_taps = lowpass(pass / rate, CHANNEL_TRANSITION * bw / rate);
-        fill_s += channel_taps.len() as f64 / rate;
-        let channel = Decimator::new(channel_taps, 1);
-        let warmup = (fill_s * rate).ceil() as usize;
+        let warmup = ((fill_s + channel_taps.len() as f64 / rate) * rate).ceil() as usize;
+        let channel = Decimator::new(&channel_taps, 1);
+        let (meas, meas_warmup, meas_delay) = if meas_bw == bw || !meas_fits {
+            (None, warmup, delay + channel.delay() * total as f64)
+        } else {
+            let taps = lowpass(meas_pass / rate, CHANNEL_TRANSITION * meas_bw / rate);
+            let w = ((fill_s + taps.len() as f64 / rate) * rate).ceil() as usize;
+            let d = Decimator::new(&taps, 1);
+            let delay = delay + d.delay() * total as f64;
+            (Some(d), w, delay)
+        };
         Ok(Channelizer {
             dc: Complex::new(0.0, 0.0),
             nco: Complex::new(1.0, 0.0),
-            nco_step: Complex::new(1.0, 0.0),
-            nco_count: 0,
+            step: Complex::new(1.0, 0.0),
+            table: vec![Complex::new(1.0, 0.0); BLOCK],
+            step_block: Complex::new(1.0, 0.0),
             stages,
             channel,
+            meas,
+            measures: meas_bw == bw || meas_fits,
             rate,
             warmup,
             skip: warmup,
+            meas_warmup,
+            meas_skip: meas_warmup,
+            meas_sum: 0.0,
+            meas_count: 0,
+            meas_delay: meas_delay.round() as u64,
+            a: vec![0.0; 2 * BLOCK],
+            b: vec![0.0; 2 * BLOCK],
+            c: vec![0.0; 2 * BLOCK],
         })
     }
 
     /// New activity: channel offset relative to the LO. The DC state is kept.
     fn start(&mut self, offset_hz: f64, fs: f64) {
         self.nco = Complex::new(1.0, 0.0);
-        self.nco_step = Complex::from_polar(1.0, -2.0 * std::f64::consts::PI * offset_hz / fs);
+        self.step = Complex::from_polar(1.0, -2.0 * std::f64::consts::PI * offset_hz / fs);
+        let mut p = Complex::new(1.0f64, 0.0);
+        for t in &mut self.table {
+            *t = Complex::new(p.re as f32, p.im as f32);
+            p *= self.step;
+        }
+        self.step_block = p;
         for s in &mut self.stages {
             s.reset();
         }
         self.channel.reset();
+        if let Some(m) = &mut self.meas {
+            m.reset();
+        }
         self.skip = self.warmup;
+        self.meas_skip = self.meas_warmup;
+        self.meas_sum = 0.0;
+        self.meas_count = 0;
     }
 
-    fn push(&mut self, x: Complex<f32>) -> Option<Complex<f32>> {
-        self.dc += (x - self.dc) * DC_ALPHA;
-        let x = x - self.dc;
-        let mixed = x * Complex::new(self.nco.re as f32, self.nco.im as f32);
-        self.nco *= self.nco_step;
-        self.nco_count += 1;
-        if self.nco_count >= 4096 {
+    /// Processes the input samples and calls `emit` for every channel sample (after the
+    /// warm-up).
+    fn process(&mut self, input: &[Complex<f32>], mut emit: impl FnMut(Complex<f32>)) {
+        for block in input.chunks(BLOCK) {
+            let n = block.len();
+            // DC removal, `dc = β·dc + α·x` with β = 1 - α: a recurrence, unrolled by four so
+            // the chain from one group to the next is one multiplication and one addition.
+            let (a, b) = (DC_ALPHA, 1.0 - DC_ALPHA);
+            let (b2, b3) = (b * b, b * b * b);
+            let b4 = b2 * b2;
+            let mut dc = self.dc;
+            let (quads, rest) = block.as_chunks::<4>();
+            let (out_quads, _) = self.a.as_chunks_mut::<8>();
+            for (q, o) in quads.iter().zip(out_quads.iter_mut()) {
+                let u = [q[0] * a, q[1] * a, q[2] * a, q[3] * a];
+                let d = [
+                    dc * b + u[0],
+                    dc * b2 + (u[0] * b + u[1]),
+                    dc * b3 + (u[0] * b2 + u[1] * b + u[2]),
+                    dc * b4 + (u[0] * b3 + u[1] * b2 + u[2] * b + u[3]),
+                ];
+                for i in 0..4 {
+                    o[2 * i] = q[i].re - d[i].re;
+                    o[2 * i + 1] = q[i].im - d[i].im;
+                }
+                dc = d[3];
+            }
+            let (pairs, _) = self.a.as_chunks_mut::<2>();
+            for (&x, o) in rest.iter().zip(&mut pairs[4 * quads.len()..]) {
+                dc = dc * b + x * a;
+                *o = [x.re - dc.re, x.im - dc.im];
+            }
+            self.dc = dc;
+            let (pairs, _) = self.a.as_chunks_mut::<2>();
+            // The mix with the NCO: independent samples.
+            let base = Complex::new(self.nco.re as f32, self.nco.im as f32);
+            for (o, &t) in pairs[..n].iter_mut().zip(&self.table) {
+                let p = base * t;
+                let x = Complex::new(o[0], o[1]);
+                let m = x * p;
+                *o = [m.re, m.im];
+            }
+            self.nco *= if n == BLOCK {
+                self.step_block
+            } else {
+                self.step.powi(n as i32)
+            };
             // Phasor renormalization, so rounding errors do not change the amplitude.
             self.nco /= self.nco.norm();
-            self.nco_count = 0;
+
+            let mut len = n;
+            for s in &mut self.stages {
+                len = s.process(&self.a[..2 * len], &mut self.b);
+                std::mem::swap(&mut self.a, &mut self.b);
+            }
+            let out = self.channel.process(&self.a[..2 * len], &mut self.b);
+            let same = self.meas.is_none() && self.measures;
+            for p in self.b[..2 * out].as_chunks::<2>().0 {
+                if self.skip > 0 {
+                    self.skip -= 1;
+                    continue;
+                }
+                let y = Complex::new(p[0], p[1]);
+                if same {
+                    self.meas_sum += y.norm_sqr() as f64;
+                    self.meas_count += 1;
+                }
+                emit(y);
+            }
+            if let Some(m) = &mut self.meas {
+                let k = m.process(&self.a[..2 * len], &mut self.c);
+                for p in self.c[..2 * k].as_chunks::<2>().0 {
+                    if self.meas_skip > 0 {
+                        self.meas_skip -= 1;
+                        continue;
+                    }
+                    self.meas_sum += (p[0] * p[0] + p[1] * p[1]) as f64;
+                    self.meas_count += 1;
+                }
+            }
         }
-        let mut v = mixed;
-        for s in &mut self.stages {
-            v = s.push(v)?;
-        }
-        let y = self.channel.push(v)?;
-        if self.skip > 0 {
-            self.skip -= 1;
-            return None;
-        }
-        Some(y)
+    }
+
+    /// Mean channel power (linear, full scale = 1) since the previous call, `None` without
+    /// measured samples.
+    fn take_level(&mut self) -> Option<f64> {
+        let level = (self.meas_count > 0).then(|| self.meas_sum / self.meas_count as f64);
+        self.meas_sum = 0.0;
+        self.meas_count = 0;
+        level
     }
 }
 
@@ -274,7 +514,10 @@ pub enum Ctrl {
         freq: u64,
         offset_hz: f64,
         mode: Modulation,
+        /// The demodulator filter width.
         bw: f64,
+        /// The width of the channel power measurement (the detection width).
+        meas_bw: f64,
     },
     /// End of an activity. Samples from `tail_from` to `at` are the tail after the signal
     /// disappeared (the time to confirm the drop below the threshold): their audio is cut out
@@ -303,10 +546,28 @@ pub struct Report {
     pub digi_dropped: u64,
 }
 
+/// The channel power measured by the DSP thread over one scanner block, so the scanner does
+/// not need its own spectrum of every block in the Locked state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChannelLevel {
+    /// The activity (number of Start messages so far, from 1): levels of an ended activity are
+    /// recognized and ignored.
+    pub activity: u64,
+    /// Stream position of the start of the measured samples, corrected for the filter delay.
+    pub start: u64,
+    /// Mean channel power over the block (dBFS, a full-scale tone is 0 dBFS).
+    pub power_db: f32,
+}
+
 pub struct WorkerConfig {
     pub sample_rate: f64,
-    /// Plan channel widths: channel chains are built once, at startup.
-    pub bandwidths: Vec<f64>,
+    /// (Demodulator width, measurement width) pairs of the plan channels: channel chains are
+    /// built once, at startup.
+    pub widths: Vec<(f64, f64)>,
+    /// Scanner block length (samples): one `ChannelLevel` per block, at the block boundaries.
+    pub meas_block: usize,
+    /// Where the levels go (to the scanner).
+    pub levels: Sender<ChannelLevel>,
     pub deemph_us: Option<f64>,
     pub audio: AudioDspConfig,
     pub output_rate: f64,
@@ -333,11 +594,15 @@ pub fn spawn_worker(
     mut digi: Option<rtrb::Producer<i16>>,
 ) -> Result<JoinHandle<()>, String> {
     let mut chains = Vec::new();
-    for &bw in &cfg.bandwidths {
-        if !chains.iter().any(|(b, _): &(f64, Channelizer)| *b == bw) {
-            chains.push((bw, Channelizer::new(cfg.sample_rate, bw)?));
+    for &w in &cfg.widths {
+        if !chains
+            .iter()
+            .any(|(k, _): &((f64, f64), Channelizer)| *k == w)
+        {
+            chains.push((w, Channelizer::new(cfg.sample_rate, w.0, w.1)?));
         }
     }
+    let meas_block = cfg.meas_block.max(1) as u64;
     let fade_len = (FADE_S as f64 * AUDIO_RATE) as usize;
     // The audio buffer should not grow beyond about 0.25 s (SDR and sound card clock drift).
     let max_fill = (0.25 * cfg.output_rate) as usize * cfg.output_channels;
@@ -371,6 +636,8 @@ pub fn spawn_worker(
             let mut dropped: u64 = 0;
             let report_every = (REPORT_EVERY_S * AUDIO_RATE) as u64;
             let mut last_frozen: u64 = 0;
+            // Start messages so far (the scanner counts them the same way).
+            let mut activity: u64 = 0;
 
             // Sends a 48 kHz sample to the sound card output (through the resampler), without
             // blocking.
@@ -392,7 +659,14 @@ pub fn spawn_worker(
 
             loop {
                 if pending.is_none() {
-                    match ctrl.recv_timeout(Duration::from_millis(1)) {
+                    // Without an activity no samples come, so there is nothing to poll for:
+                    // waiting long does not keep the thread busy while scanning.
+                    let wait = if active.is_none() && iq.slots() == 0 {
+                        IDLE_WAIT
+                    } else {
+                        Duration::from_millis(1)
+                    };
+                    match ctrl.recv_timeout(wait) {
                         Ok(m) => pending = Some(m),
                         Err(RecvTimeoutError::Timeout) => {}
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -409,8 +683,7 @@ pub fn spawn_worker(
                             dsp.nr_mix =
                                 crate::audio_dsp::nr_mix(cfg.nr_strength.load(Ordering::Relaxed));
                             let ch = &mut chains[ci].1;
-                            for &x in a.iter().chain(b) {
-                                let Some(bb) = ch.push(x) else { continue };
+                            let mut demod = |bb: Complex<f32>| {
                                 let v = match mode {
                                     Modulation::Nfm => fm.process(bb),
                                     Modulation::Am => am.process(bb),
@@ -426,7 +699,7 @@ pub fn spawn_worker(
                                                 digi_dropped += 1;
                                             }
                                         });
-                                        continue;
+                                        return;
                                     }
                                 };
                                 to_48k.push(v, |s| {
@@ -449,6 +722,27 @@ pub fn spawn_worker(
                                         );
                                     }
                                 });
+                            };
+                            // Split at the scanner block boundaries: one level per block.
+                            let mut pos = consumed;
+                            for part in [a, b] {
+                                let mut rest = part;
+                                while !rest.is_empty() {
+                                    let left = (meas_block - pos % meas_block) as usize;
+                                    let (seg, r) = rest.split_at(left.min(rest.len()));
+                                    rest = r;
+                                    ch.process(seg, &mut demod);
+                                    pos += seg.len() as u64;
+                                    if pos.is_multiple_of(meas_block)
+                                        && let Some(p) = ch.take_level()
+                                    {
+                                        let _ = cfg.levels.try_send(ChannelLevel {
+                                            activity,
+                                            start: (pos - meas_block).saturating_sub(ch.meas_delay),
+                                            power_db: (10.0 * p.max(1e-20).log10()) as f32,
+                                        });
+                                    }
+                                }
                             }
                             if audio_samples - reported_samples >= report_every {
                                 let _ = reports.try_send(Report {
@@ -485,9 +779,11 @@ pub fn spawn_worker(
                         offset_hz,
                         mode,
                         bw,
+                        meas_bw,
                         ..
                     } => {
-                        let Some(ci) = chains.iter().position(|(b, _)| *b == bw) else {
+                        activity += 1;
+                        let Some(ci) = chains.iter().position(|(k, _)| *k == (bw, meas_bw)) else {
                             continue;
                         };
                         let rate = chains[ci].1.rate;
@@ -571,12 +867,251 @@ pub fn spawn_worker(
 mod tests {
     use super::*;
 
+    /// The previous channelizer, sample by sample: the reference for the block one.
+    #[allow(dead_code)] // kept as it was
+    mod reference {
+        use super::super::*;
+
+        /// FIR decimator (factor 1 = filter only). History in a double buffer, so the sample window is
+        /// always a contiguous slice. No allocation in `push`.
+        pub(super) struct RefDecimator {
+            taps: Vec<f32>,
+            hist: Vec<Complex<f32>>,
+            pos: usize,
+            factor: usize,
+            phase: usize,
+        }
+
+        impl RefDecimator {
+            pub(super) fn new(taps: Vec<f32>, factor: usize) -> Self {
+                let n = taps.len();
+                RefDecimator {
+                    taps,
+                    hist: vec![Complex::new(0.0, 0.0); 2 * n],
+                    pos: 0,
+                    factor,
+                    phase: 0,
+                }
+            }
+
+            fn reset(&mut self) {
+                self.hist.fill(Complex::new(0.0, 0.0));
+                self.pos = 0;
+                self.phase = 0;
+            }
+
+            pub(super) fn push(&mut self, x: Complex<f32>) -> Option<Complex<f32>> {
+                let n = self.taps.len();
+                self.hist[self.pos] = x;
+                self.hist[self.pos + n] = x;
+                self.pos = (self.pos + 1) % n;
+                self.phase += 1;
+                if self.phase < self.factor {
+                    return None;
+                }
+                self.phase = 0;
+                // Window: the oldest sample at position `pos`, the newest at `pos + n - 1`.
+                let window = &self.hist[self.pos..self.pos + n];
+                let mut acc = Complex::new(0.0f32, 0.0);
+                for (s, &t) in window.iter().zip(self.taps.iter().rev()) {
+                    acc += s * t;
+                }
+                Some(acc)
+            }
+        }
+
+        /// Channel extraction: NCO, multi-stage decimation and channel filter.
+        pub(super) struct RefChannelizer {
+            dc: Complex<f32>,
+            nco: Complex<f64>,
+            nco_step: Complex<f64>,
+            nco_count: u32,
+            stages: Vec<RefDecimator>,
+            channel: RefDecimator,
+            rate: f64,
+            /// Warm-up after start (in output samples): the time to fill the history of all filters.
+            /// Until then the output ramps up from zero and does not reach the demodulator (AM impulse,
+            /// click).
+            pub(super) warmup: usize,
+            skip: usize,
+        }
+
+        impl RefChannelizer {
+            pub(super) fn new(fs: f64, bw: f64) -> Result<Self, String> {
+                let total = (fs / MIN_CHANNEL_RATE).floor() as usize;
+                if total < 1 {
+                    return Err(format!(
+                        "sample rate {fs} Hz is lower than {MIN_CHANNEL_RATE} Hz"
+                    ));
+                }
+                let rate = fs / total as f64;
+                let pass = bw / 2.0;
+                if rate - 2.0 * pass <= 0.0 {
+                    return Err(format!(
+                        "bw {} kHz too wide for the demodulation chain ({rate:.0} Hz)",
+                        bw / 1e3
+                    ));
+                }
+                let mut stages = Vec::new();
+                let mut fs_in = fs;
+                let mut fill_s = 0.0;
+                for m in factors(total) {
+                    let fs_out = fs_in / m as f64;
+                    // Protects the channel band from aliases: stopband from fs_out - bw/2.
+                    let transition = (fs_out - 2.0 * pass) / fs_in;
+                    let cutoff = fs_out / 2.0 / fs_in;
+                    let taps = lowpass(cutoff, transition);
+                    fill_s += taps.len() as f64 / fs_in;
+                    stages.push(RefDecimator::new(taps, m));
+                    fs_in = fs_out;
+                }
+                let channel_taps = lowpass(pass / rate, CHANNEL_TRANSITION * bw / rate);
+                fill_s += channel_taps.len() as f64 / rate;
+                let channel = RefDecimator::new(channel_taps, 1);
+                let warmup = (fill_s * rate).ceil() as usize;
+                Ok(RefChannelizer {
+                    dc: Complex::new(0.0, 0.0),
+                    nco: Complex::new(1.0, 0.0),
+                    nco_step: Complex::new(1.0, 0.0),
+                    nco_count: 0,
+                    stages,
+                    channel,
+                    rate,
+                    warmup,
+                    skip: warmup,
+                })
+            }
+
+            /// New activity: channel offset relative to the LO. The DC state is kept.
+            pub(super) fn start(&mut self, offset_hz: f64, fs: f64) {
+                self.nco = Complex::new(1.0, 0.0);
+                self.nco_step =
+                    Complex::from_polar(1.0, -2.0 * std::f64::consts::PI * offset_hz / fs);
+                for s in &mut self.stages {
+                    s.reset();
+                }
+                self.channel.reset();
+                self.skip = self.warmup;
+            }
+
+            pub(super) fn push(&mut self, x: Complex<f32>) -> Option<Complex<f32>> {
+                self.dc += (x - self.dc) * DC_ALPHA;
+                let x = x - self.dc;
+                let mixed = x * Complex::new(self.nco.re as f32, self.nco.im as f32);
+                self.nco *= self.nco_step;
+                self.nco_count += 1;
+                if self.nco_count >= 4096 {
+                    // Phasor renormalization, so rounding errors do not change the amplitude.
+                    self.nco /= self.nco.norm();
+                    self.nco_count = 0;
+                }
+                let mut v = mixed;
+                for s in &mut self.stages {
+                    v = s.push(v)?;
+                }
+                let y = self.channel.push(v)?;
+                if self.skip > 0 {
+                    self.skip -= 1;
+                    return None;
+                }
+                Some(y)
+            }
+        }
+    }
+
+    use reference::RefChannelizer;
+
+    /// Deterministic test signal: tones (offset from the LO, amplitude), uniform noise of
+    /// amplitude `noise` on each component and a DC component.
+    fn signal(fs: f64, len: usize, tones: &[(f64, f32)], noise: f32, dc: f32) -> Vec<Complex<f32>> {
+        let mut seed: u32 = 12345;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 2.0
+        };
+        (0..len)
+            .map(|i| {
+                let t = i as f64 / fs;
+                let mut x = Complex::new(dc + noise * rnd(), noise * rnd());
+                for &(f, a) in tones {
+                    let ph = (std::f64::consts::TAU * f * t).rem_euclid(std::f64::consts::TAU);
+                    x += Complex::from_polar(a, ph as f32);
+                }
+                x
+            })
+            .collect()
+    }
+
+    /// Runs the block channelizer over `input` in chunks of the given sizes (cycled).
+    fn run_blocks(
+        ch: &mut Channelizer,
+        input: &[Complex<f32>],
+        sizes: &[usize],
+    ) -> Vec<Complex<f32>> {
+        let mut out = Vec::new();
+        let mut rest = input;
+        let mut i = 0;
+        while !rest.is_empty() {
+            let (seg, r) = rest.split_at(sizes[i % sizes.len()].min(rest.len()));
+            rest = r;
+            i += 1;
+            ch.process(seg, |y| out.push(y));
+        }
+        out
+    }
+
     #[test]
     fn factorization() {
         assert_eq!(factors(125), vec![5, 5, 5]);
         assert_eq!(factors(62), vec![2, 31]);
         assert_eq!(factors(50), vec![2, 5, 5]);
         assert_eq!(factors(1), Vec::<usize>::new());
+    }
+
+    /// The block channelizer gives the output of the sample-by-sample one: FM and AM widths,
+    /// offsets on both sides, decimation factors from 2.4, 6 and 10 MSps, chunk sizes that are
+    /// not multiples of anything, a second activity after a restart.
+    #[test]
+    fn block_channelizer_matches_reference() {
+        for (fs, bw, offset) in [
+            (2_400_000.0, 12_500.0, 300_000.0),
+            (6_000_000.0, 12_500.0, -1_200_000.0),
+            (6_000_000.0, 8_333.0, 700_000.0),
+            (10_000_000.0, 25_000.0, 2_100_000.0),
+            (10_000_000.0, 12_500.0, -310_000.0),
+        ] {
+            let input = signal(
+                fs,
+                (0.03 * fs) as usize,
+                &[
+                    (offset + 1_500.0, 0.3),
+                    (offset - 4_000.0, 0.1),
+                    (offset + 40_000.0, 0.5),
+                ],
+                0.05,
+                0.02,
+            );
+            let mut old = RefChannelizer::new(fs, bw).unwrap();
+            let mut new = Channelizer::new(fs, bw, bw).unwrap();
+            assert_eq!(new.warmup, old.warmup, "{fs} {bw}: warm-up");
+            for (activity, off) in [offset, offset + 12_500.0].into_iter().enumerate() {
+                old.start(off, fs);
+                new.start(off, fs);
+                let want: Vec<Complex<f32>> = input.iter().filter_map(|&x| old.push(x)).collect();
+                let got = run_blocks(&mut new, &input, &[1000, 4097, 333, 9000, 1, 12_345]);
+                assert_eq!(got.len(), want.len(), "{fs} {bw} {off}: output samples");
+                assert!(want.len() > 500, "{fs} {bw}: {} outputs", want.len());
+                let err = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).norm())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    err < 1e-4,
+                    "{fs} {bw} {off} activity {activity}: error {err}"
+                );
+            }
+        }
     }
 
     /// A tone in a channel offset by 1.2 MHz from the LO passes, a tone 25 kHz away is
@@ -586,20 +1121,13 @@ mod tests {
         let fs = 6_000_000.0;
         let offset = 1_200_000.0;
         let power = |f: f64| {
-            let mut ch = Channelizer::new(fs, 12_500.0).unwrap();
+            let mut ch = Channelizer::new(fs, 12_500.0, 12_500.0).unwrap();
             ch.start(offset, fs);
-            let mut acc = 0.0f64;
-            let mut n = 0;
-            for i in 0..600_000 {
-                let ph = 2.0 * std::f64::consts::PI * f * i as f64 / fs;
-                if let Some(y) = ch.push(Complex::from_polar(1.0, ph as f32)) {
-                    n += 1;
-                    if n > 1000 {
-                        acc += y.norm_sqr() as f64;
-                    }
-                }
-            }
-            10.0 * (acc / (n - 1000) as f64).log10()
+            let input = signal(fs, 600_000, &[(f, 1.0)], 0.0, 0.0);
+            let out = run_blocks(&mut ch, &input, &[4096]);
+            let tail = &out[1000..];
+            10.0 * (tail.iter().map(|y| y.norm_sqr() as f64).sum::<f64>() / tail.len() as f64)
+                .log10()
         };
         let inside = power(offset + 1_000.0);
         let adjacent = power(offset + 25_000.0);
@@ -612,9 +1140,235 @@ mod tests {
     #[test]
     fn channel_rate_near_48k() {
         for (fs, expect) in [(6e6, 48_000.0), (3e6, 3e6 / 62.0), (2.4e6, 48_000.0)] {
-            let ch = Channelizer::new(fs, 12_500.0).unwrap();
+            let ch = Channelizer::new(fs, 12_500.0, 12_500.0).unwrap();
             assert!((ch.rate - expect).abs() < 1e-6, "{fs}: {}", ch.rate);
         }
+    }
+
+    /// The level of the DSP thread agrees with the spectrum measurement of the scanner
+    /// (`measure_channel`) for a tone and for noise, also with a measurement width different
+    /// from the demodulator width.
+    #[test]
+    fn level_matches_spectrum_measurement() {
+        use crate::detector::{Detector, DetectorConfig};
+        use crate::plan::{RangeSpec, Step, ranges_plan};
+        let fs = 6_000_000.0;
+        let r = RangeSpec {
+            start: 430_000_000,
+            stop: 440_000_000,
+            step: Step::from_hz(12_500),
+            bw: 12_500.0,
+            bw_explicit: false,
+            mode: Modulation::Nfm,
+        };
+        let plan = ranges_plan(&[r], 4_800_000, 1).unwrap();
+        let mut det = Detector::new(
+            &plan,
+            &DetectorConfig {
+                fft_size: 2048,
+                frames: 2,
+                dc_mask: 1,
+                sample_rate: fs,
+                usable_hz: 4_800_000.0,
+            },
+        )
+        .unwrap();
+        let block = det.samples_needed();
+        let offset = 1_212_500.0;
+        let db = |p: f64| 10.0 * p.log10();
+        for (name, tones, noise, bw, meas_bw) in [
+            (
+                "tone",
+                vec![(offset + 1_000.0, 0.5f32)],
+                0.0,
+                12_500.0,
+                12_500.0,
+            ),
+            ("noise", vec![], 0.1, 12_500.0, 12_500.0),
+            ("noise, wider measurement", vec![], 0.1, 12_500.0, 25_000.0),
+            (
+                "noise, narrower measurement",
+                vec![],
+                0.1,
+                25_000.0,
+                12_500.0,
+            ),
+        ] {
+            let input = signal(fs, 200 * block, &tones, noise, 0.0);
+            let mut ch = Channelizer::new(fs, bw, meas_bw).unwrap();
+            ch.start(offset, fs);
+            let (mut dsp, mut fft) = (0.0, 0.0);
+            let mut n = 0;
+            for (i, b) in input.chunks(block).enumerate() {
+                ch.process(b, |_| {});
+                let level = ch.take_level();
+                // After the warm-up of the filters.
+                if i >= 4 {
+                    dsp += level.unwrap_or(0.0);
+                    fft += 10f64.powf(det.measure_channel(b, offset, meas_bw).0 as f64 / 10.0);
+                    n += 1;
+                }
+            }
+            let (dsp, fft) = (db(dsp / n as f64), db(fft / n as f64));
+            assert!(
+                (dsp - fft).abs() < 0.5,
+                "{name}: DSP {dsp:.2} dB, spectrum {fft:.2} dB"
+            );
+        }
+    }
+
+    /// The measurement delay: the level of a tone switched on at a known sample rises half
+    /// way at that sample plus `meas_delay`.
+    #[test]
+    fn level_delay_matches_filters() {
+        for (fs, bw, meas_bw) in [
+            (6_000_000.0, 12_500.0, 12_500.0),
+            (6_000_000.0, 12_500.0, 25_000.0),
+            (2_400_000.0, 8_333.0, 8_333.0),
+        ] {
+            let offset = 400_000.0;
+            let on_at = 150_000;
+            let mut input = signal(fs, 300_000, &[(offset + 500.0, 1.0)], 0.0, 0.0);
+            input[..on_at].fill(Complex::new(0.0, 0.0));
+            let mut ch = Channelizer::new(fs, bw, meas_bw).unwrap();
+            ch.start(offset, fs);
+            // One level per output sample of the measurement: blocks of one decimation step.
+            let total = (fs / ch.rate).round() as usize;
+            let mut crossed = None;
+            for (i, b) in input.chunks(total).enumerate() {
+                ch.process(b, |_| {});
+                if let Some(p) = ch.take_level()
+                    && p >= 0.25
+                {
+                    crossed = Some((i + 1) * total);
+                    break;
+                }
+            }
+            let crossed = crossed.unwrap() as f64;
+            let want = (on_at as u64 + ch.meas_delay) as f64;
+            assert!(
+                (crossed - want).abs() <= 2.0 * total as f64,
+                "{fs} {bw}/{meas_bw}: half level at {crossed}, expected {want}"
+            );
+        }
+    }
+
+    /// The DSP thread sends one level per scanner block of an activity, with the activity
+    /// number and the block position corrected for the delay, and none outside an activity.
+    #[test]
+    fn worker_sends_levels_per_block() {
+        let fs = 6_000_000.0;
+        let block = 4096usize;
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+        let (report_tx, _report_rx) = crossbeam_channel::bounded(64);
+        let (level_tx, level_rx) = crossbeam_channel::unbounded();
+        let (mut iq_tx, iq_rx) = rtrb::RingBuffer::new(100 * block);
+        let (audio_tx, _audio_rx) = rtrb::RingBuffer::new(48_000);
+        let delay = Channelizer::new(fs, 12_500.0, 12_500.0).unwrap().meas_delay;
+        let worker = spawn_worker(
+            WorkerConfig {
+                sample_rate: fs,
+                widths: vec![(12_500.0, 12_500.0)],
+                meas_block: block,
+                levels: level_tx,
+                deemph_us: None,
+                audio: AudioDspConfig {
+                    band: None,
+                    agc: false,
+                    agc_target_db: -20.0,
+                    agc_target_am_db: -20.0,
+                    agc_max_gain_db: 30.0,
+                },
+                output_rate: AUDIO_RATE,
+                output_channels: 1,
+                tail_max_s: 0.1,
+                digi_gain: 1.0,
+                nr: Arc::new(AtomicBool::new(false)),
+                nr_strength: Arc::new(AtomicU32::new(50)),
+            },
+            ctrl_rx,
+            iq_rx,
+            audio_tx,
+            Arc::new(AtomicBool::new(false)),
+            report_tx,
+            None,
+        )
+        .unwrap();
+        let input = signal(fs, 30 * block, &[(101_000.0, 0.1)], 0.01, 0.0);
+        let mut pushed = 0u64;
+        let mut push = |blocks: std::ops::Range<usize>| {
+            for b in blocks {
+                for &x in &input[b * block..(b + 1) * block] {
+                    iq_tx.push(x).unwrap();
+                }
+                pushed += block as u64;
+            }
+            pushed
+        };
+        let start = |at: u64| Ctrl::Start {
+            at,
+            freq: 430_100_000,
+            offset_hz: 100_000.0,
+            mode: Modulation::Nfm,
+            bw: 12_500.0,
+            meas_bw: 12_500.0,
+        };
+        // Blocks before the first activity, then two activities with a gap between them.
+        let at = push(0..2);
+        ctrl_tx.send(start(at)).unwrap();
+        let at = push(2..12);
+        ctrl_tx.send(Ctrl::Stop { at, tail_from: at }).unwrap();
+        let at = push(12..15);
+        ctrl_tx.send(start(at)).unwrap();
+        let at = push(15..25);
+        ctrl_tx.send(Ctrl::Stop { at, tail_from: at }).unwrap();
+        // The worker ends when the messages are gone (after the last one is handled).
+        drop(ctrl_tx);
+        worker.join().unwrap();
+        let levels: Vec<ChannelLevel> = level_rx.try_iter().collect();
+        for (activity, blocks) in [(1, 2..12u64), (2, 15..25u64)] {
+            let got: Vec<&ChannelLevel> =
+                levels.iter().filter(|l| l.activity == activity).collect();
+            // The first block of an activity may fall in the warm-up of the filters.
+            assert!(
+                got.len() >= 7 && got.len() <= 10,
+                "activity {activity}: {got:?}"
+            );
+            let first_end = blocks.end - got.len() as u64;
+            for (l, b) in got.iter().zip(first_end..) {
+                assert_eq!(l.start, (b * block as u64).saturating_sub(delay), "{l:?}");
+                assert!((l.power_db + 20.0).abs() < 1.0, "{l:?}");
+            }
+        }
+        assert!(levels.iter().all(|l| l.activity == 1 || l.activity == 2));
+    }
+
+    /// Throughput of the old and the new channelizer at 6 MSps (`cargo test --release --
+    /// --ignored --nocapture throughput`).
+    #[test]
+    #[ignore]
+    fn throughput() {
+        let fs = 6_000_000.0;
+        let input = signal(fs, 6_000_000, &[(1_200_000.0, 0.5)], 0.05, 0.0);
+        let mut old = RefChannelizer::new(fs, 12_500.0).unwrap();
+        old.start(1_200_000.0, fs);
+        let t = std::time::Instant::now();
+        let n = input.iter().filter_map(|&x| old.push(x)).count();
+        let old_s = t.elapsed().as_secs_f64();
+        let mut new = Channelizer::new(fs, 12_500.0, 12_500.0).unwrap();
+        new.start(1_200_000.0, fs);
+        let t = std::time::Instant::now();
+        let mut m = 0;
+        for b in input.chunks(32_768) {
+            new.process(b, |_| m += 1);
+        }
+        let new_s = t.elapsed().as_secs_f64();
+        assert_eq!(n, m);
+        println!(
+            "channelizer 6 MSps: old {:.1} MS/s, new {:.1} MS/s",
+            input.len() as f64 / old_s / 1e6,
+            input.len() as f64 / new_s / 1e6
+        );
     }
 
     #[test]

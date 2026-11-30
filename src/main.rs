@@ -1100,16 +1100,26 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
     // Channel chains for every width a channel can get, also after its mode is changed from the
     // TUI (`[l]` with `[Tab] digi`): the plan widths, the widths without the channel file and
     // the digi width.
-    let mut bandwidths: Vec<f64> = plan
+    // Each with the detection width of the channel, which the DSP thread measures for the
+    // scanner.
+    let mut widths: Vec<(f64, f64)> = plan
         .channels
         .iter()
-        .flat_map(|c| [c.demod_bw, c.base.1])
-        .chain([plan::DIGI_BW_HZ])
+        .flat_map(|c| {
+            [
+                (c.demod_bw, c.bw),
+                (c.base.1, c.bw),
+                (plan::DIGI_BW_HZ, c.bw),
+            ]
+        })
         .collect();
-    bandwidths.sort_by(f64::total_cmp);
-    bandwidths.dedup();
+    widths.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    widths.dedup();
     let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
     let (report_tx, report_rx) = crossbeam_channel::bounded(64);
+    // Levels of about a second of blocks: the scanner reads them after every block.
+    let (level_tx, level_rx) =
+        crossbeam_channel::bounded((rate / det.samples_needed() as f64).ceil() as usize + 16);
     let iq_capacity = ((IQ_BUFFER_S * rate) as usize).max(4 * det.samples_needed());
     let (iq_tx, iq_rx) = rtrb::RingBuffer::new(iq_capacity);
     let nr = Arc::new(std::sync::atomic::AtomicBool::new(cli.nr));
@@ -1124,14 +1134,18 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
     let worker = demod::spawn_worker(
         demod::WorkerConfig {
             sample_rate: rate,
-            bandwidths,
+            widths,
+            meas_block: det.samples_needed(),
+            levels: level_tx,
             deemph_us: cli.deemph.0,
             audio: audio_cfg,
             output_rate: out.rate,
             output_channels: out.channels,
             // Tail: the time to confirm the signal loss plus a margin for the measurement block
-            // length.
-            tail_max_s: scanner::EXIT_HOLD.as_secs_f64() + 4.0 * det.samples_needed() as f64 / rate,
+            // length, the levels arriving a block or two later and the filter delay.
+            tail_max_s: scanner::EXIT_HOLD.as_secs_f64()
+                + 6.0 * det.samples_needed() as f64 / rate
+                + 0.005,
             digi_gain: 10f32.powf(cli.digi_gain / 20.0),
             nr: nr.clone(),
             nr_strength: nr_strength.clone(),
@@ -1342,7 +1356,8 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
         });
     }
 
-    let mut link = scanner::AudioLink::new(ctrl_tx, iq_tx, report_rx, out.underruns.clone());
+    let mut link =
+        scanner::AudioLink::new(ctrl_tx, iq_tx, report_rx, level_rx, out.underruns.clone());
     let result = scanner::run(
         src,
         &plan,
