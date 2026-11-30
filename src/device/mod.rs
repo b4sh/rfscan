@@ -121,8 +121,9 @@ pub trait SdrSource {
     fn tune(&mut self, hz: f64) -> Result<(), SdrError>;
     /// Applies the receiver configuration (gain, AGC, antenna, driver settings) in the order
     /// given. rfscan has no defaults or ranges of its own: values go to the driver unchanged and
-    /// its error is returned in full. The only rule: a manual stage gain disables AGC, unless the
-    /// configuration explicitly contains `agc`.
+    /// its error is returned in full. The rules: a manual stage gain disables AGC, unless the
+    /// configuration explicitly contains `agc`; `dcoffset=true|false` switches the driver DC
+    /// removal after all other keys, and `false` is refused with AGC on.
     fn configure(&mut self, config: &[(String, String)]) -> Result<(), SdrError>;
     /// Frequency correction in ppm, done by the driver (`--ppm`); an error when the driver does
     /// not support it. Returns the value read back.

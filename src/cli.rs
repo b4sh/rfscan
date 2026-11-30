@@ -48,7 +48,9 @@ pub struct Cli {
     ///
     /// Receiver configuration in Soapy syntax "key=value,...", applied in the order given.
     /// Keys: gain stages (e.g. LNA=9,MIX=10,VGA=7), driver settings (e.g. bitpack=true),
-    /// agc=true|false, antenna=NAME, bandwidth=Hz. See --list-devices for the list.
+    /// agc=true|false, antenna=NAME, bandwidth=Hz, dcoffset=true|false (the driver's DC removal,
+    /// applied last; false only with AGC off, saves CPU with an SDRplay). See --list-devices for
+    /// the list.
     /// Without this option rfscan does not change any driver settings
     #[arg(long, value_name = "KEY=VALUE,...", value_parser = parse_kwargs, help_heading = H_SDR)]
     pub gain: Option<Kwargs>,

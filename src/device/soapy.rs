@@ -404,6 +404,54 @@ fn fmt_rates(rates: &[f64]) -> String {
 /// SoapySDR drivers that are not radio receivers (a sound card through SoapyAudio).
 const NOT_A_RECEIVER: &[&str] = &["audio"];
 
+/// The `--gain` key that switches the driver DC removal (`setDCOffsetMode`).
+const DC_OFFSET_KEY: &str = "dcoffset";
+
+/// Splits the receiver configuration into the keys applied in the order given and the value of
+/// the `dcoffset` key (the last one, if given several times), which is applied after them.
+fn split_dc_offset(config: &[(String, String)]) -> (Vec<&(String, String)>, Option<&str>) {
+    let rest = config.iter().filter(|(k, _)| k != DC_OFFSET_KEY).collect();
+    let dc = config
+        .iter()
+        .rev()
+        .find(|(k, _)| k == DC_OFFSET_KEY)
+        .map(|(_, v)| v.as_str());
+    (rest, dc)
+}
+
+/// The value for `setDCOffsetMode` from `dcoffset=VALUE`, or the error. Switching the DC removal
+/// off is refused with AGC on: the AGC would count the DC component as signal and lower the
+/// gain.
+fn dc_offset_decision(value: &str, has_dc_mode: bool, agc_on: bool) -> Result<bool, String> {
+    let on = match value.trim() {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => return Err(format!("{DC_OFFSET_KEY}={value}: expected true or false")),
+    };
+    if !has_dc_mode {
+        return Err(format!(
+            "{DC_OFFSET_KEY}: this device (its SoapySDR driver) has no DC offset mode (see --list-devices)"
+        ));
+    }
+    if !on && agc_on {
+        return Err(format!(
+            "{DC_OFFSET_KEY}=false needs AGC off (agc=false or a manual gain stage): with AGC on \
+             the driver's DC removal must stay on, otherwise the AGC counts the DC component as \
+             signal and lowers the gain"
+        ));
+    }
+    Ok(on)
+}
+
+/// The DC removal state in the configuration summary.
+fn dc_summary(on: bool) -> &'static str {
+    if on {
+        "DC removal on"
+    } else {
+        "DC removal off"
+    }
+}
+
 fn is_receiver(args: &soapysdr::Args) -> bool {
     !args
         .get("driver")
@@ -631,7 +679,7 @@ impl SoapySource {
                 .set_bandwidth(RX, ch, number()?)
                 .map_err(|e| driver_err("setBandwidth", e)),
             _ => Err(SdrError::Unsupported(format!(
-                "unknown key '{key}'; available: gain stages [{}], driver settings [{}], and agc, antenna, bandwidth",
+                "unknown key '{key}'; available: gain stages [{}], driver settings [{}], and agc, antenna, bandwidth, {DC_OFFSET_KEY}",
                 self.gains.join(", "),
                 self.settings.join(", ")
             ))),
@@ -705,6 +753,7 @@ impl SdrSource for SoapySource {
     }
 
     fn configure(&mut self, config: &[(String, String)]) -> Result<(), SdrError> {
+        let (config, dc_offset) = split_dc_offset(config);
         // Manual stage gains require AGC to be off (in Airspy: LNA AGC and Mixer AGC), otherwise
         // the AGC overrides the given values. An explicit `agc=...` from the user takes
         // precedence, e.g. `agc=true,VGA=10` (AGC controls LNA and MIX, VGA manual).
@@ -723,6 +772,27 @@ impl SdrSource for SoapySource {
         }
         for (k, v) in config {
             self.configure_one(k, v)?;
+        }
+        // `dcoffset` last: the AGC state it depends on is the one after all other keys.
+        if let Some(value) = dc_offset {
+            let ch = self.channel;
+            let has_dc_mode = self
+                .dev
+                .has_dc_offset_mode(RX, ch)
+                .map_err(|e| driver_err("hasDCOffsetMode", e))?;
+            let agc_on = self
+                .dev
+                .has_gain_mode(RX, ch)
+                .map_err(|e| driver_err("hasGainMode", e))?
+                && self
+                    .dev
+                    .gain_mode(RX, ch)
+                    .map_err(|e| driver_err("getGainMode", e))?;
+            let on =
+                dc_offset_decision(value, has_dc_mode, agc_on).map_err(SdrError::Unsupported)?;
+            self.dev
+                .set_dc_offset_mode(RX, ch, on)
+                .map_err(|e| driver_err("setDCOffsetMode", e))?;
         }
         Ok(())
     }
@@ -755,6 +825,12 @@ impl SdrSource for SoapySource {
             match self.dev.gain_mode(RX, ch) {
                 Ok(on) => parts.push(format!("agc={on}")),
                 Err(e) => parts.push(format!("agc=? ({e})")),
+            }
+        }
+        if self.dev.has_dc_offset_mode(RX, ch).unwrap_or(false) {
+            match self.dev.dc_offset_mode(RX, ch) {
+                Ok(on) => parts.push(dc_summary(on).to_string()),
+                Err(e) => parts.push(format!("DC removal ? ({e})")),
             }
         }
         if let Ok(a) = self.dev.antenna(RX, ch) {
@@ -988,7 +1064,11 @@ fn describe_device(out: &mut impl Write, args: &soapysdr::Args) -> Result<(), Sd
         );
         line!(
             "      automatic DC correction: {}",
-            show(dev.has_dc_offset_mode(RX, ch), yes_no)
+            show(dev.has_dc_offset_mode(RX, ch), |b| if b {
+                format!("yes (--gain {DC_OFFSET_KEY}=true|false)")
+            } else {
+                yes_no(b)
+            })
         );
         line!(
             "      frequency correction (ppm): {}",
@@ -1061,4 +1141,72 @@ fn describe_device(out: &mut impl Write, args: &soapysdr::Args) -> Result<(), Sd
         Err(e) => line!("    stream arguments: error: {e}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kw(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn split_without_dcoffset_keeps_everything() {
+        let cfg = kw(&[("IFGR", "43"), ("agc", "false")]);
+        let (rest, dc) = split_dc_offset(&cfg);
+        assert_eq!(rest, cfg.iter().collect::<Vec<_>>());
+        assert_eq!(dc, None);
+    }
+
+    #[test]
+    fn split_takes_dcoffset_out_and_keeps_the_order() {
+        let cfg = kw(&[("dcoffset", "false"), ("IFGR", "43"), ("RFGR", "5")]);
+        let (rest, dc) = split_dc_offset(&cfg);
+        let keys: Vec<&str> = rest.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["IFGR", "RFGR"]);
+        assert_eq!(dc, Some("false"));
+    }
+
+    #[test]
+    fn split_last_dcoffset_wins() {
+        let cfg = kw(&[("dcoffset", "false"), ("dcoffset", "true")]);
+        assert_eq!(split_dc_offset(&cfg).1, Some("true"));
+    }
+
+    #[test]
+    fn decision_values() {
+        assert_eq!(dc_offset_decision("false", true, false), Ok(false));
+        assert_eq!(dc_offset_decision("0", true, false), Ok(false));
+        assert_eq!(dc_offset_decision("true", true, false), Ok(true));
+        assert_eq!(dc_offset_decision(" 1 ", true, false), Ok(true));
+        let e = dc_offset_decision("off", true, false).unwrap_err();
+        assert!(e.contains("dcoffset=off: expected true or false"), "{e}");
+    }
+
+    #[test]
+    fn decision_off_refused_with_agc_on() {
+        let e = dc_offset_decision("false", true, true).unwrap_err();
+        assert!(e.contains("needs AGC off"), "{e}");
+        assert!(e.contains("lowers the gain"), "{e}");
+        // Keeping it on is allowed in any gain mode.
+        assert_eq!(dc_offset_decision("true", true, true), Ok(true));
+    }
+
+    #[test]
+    fn decision_without_dc_offset_mode_is_an_error() {
+        for (v, agc) in [("false", false), ("true", false), ("true", true)] {
+            let e = dc_offset_decision(v, false, agc).unwrap_err();
+            assert!(e.contains("has no DC offset mode"), "{e}");
+        }
+    }
+
+    #[test]
+    fn summary_text() {
+        assert_eq!(dc_summary(true), "DC removal on");
+        assert_eq!(dc_summary(false), "DC removal off");
+    }
 }
