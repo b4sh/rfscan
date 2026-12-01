@@ -1,0 +1,122 @@
+# Debian packages (arm64, amd64) for a published release, built in Debian 12 so they run on
+# Debian 12 and newer, Raspberry Pi OS bookworm and newer and Ubuntu 24.04 and newer. Each package
+# is installed in clean containers before anything is uploaded. Run by hand (workflow_dispatch)
+# the packages are kept as workflow artifacts only.
+
+name: Debian packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:bookworm
+    steps:
+      - name: Build packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
+            pkg-config clang libclang-dev libsoapysdr-dev libasound2-dev
+      - uses: actions/checkout@v5
+      - name: Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Release version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$version" != "$TAG" ]; then
+            echo "Cargo.toml has version $version, the release is $TAG" >&2
+            exit 1
+          fi
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb --no-build
+          cd target/debian
+          for f in rfscan_*.deb; do sha256sum "$f" > "$f.sha256"; done
+          ls -l
+          dpkg-deb -I rfscan_*.deb
+          dpkg-deb -c rfscan_*.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: target/debian/rfscan_*.deb*
+          if-no-files-found: error
+
+  check:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        image: ["debian:bookworm", "debian:trixie", "ubuntu:24.04"]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb-${{ matrix.arch }}
+      - name: Install
+        run: |
+          sha256sum -c rfscan_*.deb.sha256
+          apt-get update
+          apt-get install -y --no-install-recommends ./rfscan_*.deb
+      - name: Run
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -e
+          [ "$(command -v rfscan)" = /usr/bin/rfscan ]
+          # The package version without the Debian revision, with ~ back to - (0.8.0~dev-1).
+          deb="$(dpkg-query -W -f='${Version}' rfscan)"
+          version="$(echo "${deb%-*}" | tr '~' '-')"
+          out="$(rfscan --version)"
+          echo "$out"
+          case "$out" in
+            "rfscan $version" | "rfscan $version+"*) ;;
+            *) echo "expected version $version" >&2; exit 1 ;;
+          esac
+          if [ "$EVENT" = release ] && [ "v$version" != "$TAG" ]; then
+            echo "the package has version $version, the release is $TAG" >&2
+            exit 1
+          fi
+          rfscan --list-devices
+          test -f /usr/share/doc/rfscan/copyright
+          test -f /usr/share/rfscan/rfscan.service.in
+
+  publish:
+    needs: check
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: deb-*
+          merge-multiple: true
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" rfscan_*.deb rfscan_*.deb.sha256 --repo "$GITHUB_REPOSITORY" --clobber

@@ -26,7 +26,7 @@ It works with any receiver supported by [SoapySDR](https://github.com/pothosware
 - **Detection by signal-to-noise ratio.** The noise floor is measured in every window, and a channel that rises a set number of dB above it (`--squelch-snr`) stops the scanner. A hit is first confirmed at a different tuner frequency, so receiver artifacts (images, spurs) do not stop it, and the DC spike in the middle of the band never falls on a channel.
 - **Listening.** On a stop the channel is mixed down digitally and demodulated; the audio goes through a 300-3000 Hz filter, an AGC (stations sound equally loud), speech noise reduction (RNNoise) and a limiter. After the signal disappears the scanner waits a moment (`--pause`) and goes on.
 - **Knowledge of your band.** A channel file gives names and modes to frequencies, an exclusion list skips interference and unwanted channels (one tap in the web GUI, one key in the TUI), an activity log counts how long each frequency was active, and the audio of chosen channels can be recorded to WAV files (`--record-dir`).
-- **Your own server.** A built-in web GUI shows, plays and controls the scanner in a browser on a PC or a phone, also with the screen of an Android phone locked, and several browsers can be connected at once. `--web-gui 0.0.0.0:7373` opens it to the home network, and on Linux a systemd service starts rfscan at boot on a computer without a monitor (`install.sh --service`).
+- **Your own server.** A built-in web GUI shows, plays and controls the scanner in a browser on a PC or a phone, also with the screen of an Android phone locked, and several browsers can be connected at once. `--web-gui 0.0.0.0:7373` opens it to the home network, and on Linux a systemd service starts rfscan at boot on a computer without a monitor (the one-line install asks, or `install.sh --service`).
 - **Or at the computer.** rfscan also plays the audio on the local sound card and writes a console log; `--tui` replaces the log with a text interface.
 
 ![rfscan web GUI: scanner status, controls and the detection history](docs/screenshot-web.webp)
@@ -45,7 +45,7 @@ Tested on Windows 11 and on a Raspberry Pi 4 (4 GB, Debian 13 64-bit). On the Ra
 
 1. **Get rfscan.**
    - **Windows:** download the zip from [Releases](../../releases) and unpack it. It contains `rfscan.exe` with SoapySDR and the receiver drivers, so nothing else (PothosSDR) is needed.
-   - **Linux and Raspberry Pi** (Debian, Ubuntu, Raspberry Pi OS): one command installs the build packages, the receiver drivers you choose (SoapySDR modules, SDRplay included), Rust and the latest release or the development version (it asks), after showing what it will install and asking for a confirmation; at the end it asks whether to start rfscan at boot as a systemd service. Run it as a normal user, and again to update:
+   - **Linux and Raspberry Pi** (Debian, Ubuntu, Raspberry Pi OS): one command installs the receiver drivers you choose (SoapySDR modules, SDRplay included) and the latest release or the development version (it asks), after showing what it will install and asking for a confirmation; at the end it asks whether to start rfscan at boot as a systemd service. The latest release on 64-bit ARM (Raspberry Pi) and x86 with Debian 12, Raspberry Pi OS bookworm, Ubuntu 24.04 or newer comes as a ready Debian package from the release; elsewhere, and for the development version, it installs the build packages and Rust and builds rfscan from source. Run it as a normal user, and again to update:
      ```
      curl -fsSL https://raw.githubusercontent.com/b4sh/rfscan/main/packaging/linux/get.sh | sh
      ```
@@ -81,7 +81,7 @@ Tested on Windows 11 and on a Raspberry Pi 4 (4 GB, Debian 13 64-bit). On the Ra
    web-gui = "0.0.0.0:7373"     # the web page for the home network
    local-audio = "off"          # the sound only in the browsers
    ```
-   start `rfscan` and open the printed link, with its access token, on the phone. The page is meant for a home network or a VPN only: do not forward its port on the router. On Linux `packaging/linux/install.sh --service` starts rfscan at boot. Details are in [DOC.md](DOC.md#running-rfscan-as-a-server).
+   start `rfscan` and open the printed link, with its access token, on the phone. The page is meant for a home network or a VPN only: do not forward its port on the router. On Linux the one-line install (or `packaging/linux/install.sh --service`) can start rfscan at boot. Details are in [DOC.md](DOC.md#running-rfscan-as-a-server).
 
 **At the computer instead:** without these two settings rfscan also plays the audio on the local sound card, and `rfscan --tui` gives the text interface (`q` quit, `space` skip, `x` exclude the frequency, `p` pause, `a` activity, `+`/`-` squelch).
 

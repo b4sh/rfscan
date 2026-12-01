@@ -33,6 +33,27 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.0", default-features = false, features = ["rt", "net", "time", "sync", "macros"] }
 toml = "1.1.8"
 
+# Debian package (cargo-deb), built by the release workflow: the program, the documentation and
+# the service template used by the one-line install. No maintainer scripts and no SoapySDR
+# module dependency: the modules and the service are chosen by the user.
+[package.metadata.deb]
+maintainer = "Krzysztof Kwiatkowski <1734183+b4sh@users.noreply.github.com>"
+copyright = "Krzysztof Kwiatkowski"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+Terminal radio scanner for SoapySDR receivers: scans frequency ranges or channels, \
+stops on activity and plays FM or AM audio, with a TUI and a web GUI. \
+Install the SoapySDR module of your receiver (e.g. soapysdr-module-rtlsdr) separately."""
+section = "hamradio"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/rfscan", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/rfscan/", "644"],
+    ["DOC.md", "usr/share/doc/rfscan/", "644"],
+    ["packaging/linux/rfscan.service.in", "usr/share/rfscan/", "644"],
+]
+
 [profile.release]
 opt-level = 3
 lto = "fat"
