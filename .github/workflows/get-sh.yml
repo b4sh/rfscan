@@ -1,0 +1,46 @@
+# Copies the one-line installer (packaging/linux/get.sh) to the gh-pages branch, so the project
+# page serves the current version at https://rfscan.sq1kw.info/get.sh. Runs when get.sh changes on
+# main, or by hand (workflow_dispatch). Nothing is committed when the copy is already current.
+
+name: Installer on the project page
+
+on:
+  push:
+    branches: [main]
+    paths: [packaging/linux/get.sh]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gh-pages
+  cancel-in-progress: false
+
+jobs:
+  copy:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          path: main
+      - name: Check out gh-pages
+        uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          path: pages
+      - name: Copy get.sh and push it
+        working-directory: pages
+        run: |
+          sh -n ../main/packaging/linux/get.sh
+          cp ../main/packaging/linux/get.sh get.sh
+          if git diff --quiet -- get.sh && git ls-files --error-unmatch get.sh >/dev/null 2>&1; then
+            echo "get.sh on gh-pages is current"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add get.sh
+          git commit -m "get.sh from main ${GITHUB_SHA::7}"
+          git push origin gh-pages
