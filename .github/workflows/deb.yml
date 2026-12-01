@@ -30,7 +30,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
             pkg-config clang libclang-dev libsoapysdr-dev libasound2-dev
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -56,7 +56,7 @@ jobs:
           ls -l
           dpkg-deb -I rfscan_*.deb
           dpkg-deb -c rfscan_*.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: deb-${{ matrix.arch }}
           path: target/debian/rfscan_*.deb*
@@ -72,7 +72,7 @@ jobs:
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     container: ${{ matrix.image }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: deb-${{ matrix.arch }}
       - name: Install
@@ -87,7 +87,7 @@ jobs:
         run: |
           set -e
           [ "$(command -v rfscan)" = /usr/bin/rfscan ]
-          # The package version without the Debian revision, with ~ back to - (0.8.0~dev-1).
+          # The package version without the Debian revision (0.8.0-1, 0.8.0-dev-1), a ~ as -.
           deb="$(dpkg-query -W -f='${Version}' rfscan)"
           version="$(echo "${deb%-*}" | tr '~' '-')"
           out="$(rfscan --version)"
@@ -111,7 +111,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: deb-*
           merge-multiple: true
