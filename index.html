@@ -112,22 +112,28 @@ nav .links a.btn { opacity: 1; }
 .hero h1 .g { color: var(--lime); display: block; }
 .hero p.lead { font-size: 21px; color: var(--dim); margin: 0 auto 38px; max-width: 37em; }
 .hero .cta { justify-content: center; }
-.install {
-  display: flex; align-items: center; gap: 12px; max-width: 100%; width: max-content; margin: 0 auto 26px;
-  padding: 8px 8px 8px 22px; background: #101114; border: 1px solid var(--line2); border-radius: 999px;
-  font-size: 17px; text-align: left;
+.btn .chev { width: 16px; height: 16px; margin-left: -2px; }
+.pop {
+  position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px;
+  background: rgba(10, 11, 13, .72); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
 }
-.install .os { flex: none; color: var(--dim); font-size: 15px; }
-.install code { min-width: 0; overflow-x: auto; white-space: nowrap; color: var(--text); font-size: 16px; scrollbar-width: none; }
-.install code::-webkit-scrollbar { display: none; }
-.install code .p { color: var(--lime); user-select: none; }
-.install button {
-  flex: none; padding: 8px 18px; border-radius: 999px; border: 1px solid var(--line2); background: transparent;
-  color: var(--text); font: 500 15px var(--sans); cursor: pointer; transition: background .2s, color .2s;
+.pop[hidden] { display: none; }
+.pop-box:focus { outline: none; }
+.pop-box {
+  width: max-content; max-width: calc(100vw - 32px); min-width: 0; padding: 10px; text-align: left;
+  background: #1d2025; border: 1px solid var(--line2); border-radius: 24px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, .6);
 }
-.install button:hover { background: var(--text); color: var(--ink); }
-.install button.done { background: var(--lime); border-color: var(--lime); color: var(--ink); }
-@media (max-width: 700px) { .install { border-radius: 18px; flex-wrap: wrap; padding: 12px 14px; } .install .os { width: 100%; } .install code { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; } .install button { margin-left: auto; } }
+.pop-box .h { display: block; padding: 10px 18px 6px; color: var(--lime); font-size: 24px; font-weight: 500; line-height: 1.2; letter-spacing: -.01em; }
+.pop-box a { display: block; padding: 12px 18px; border-radius: 16px; color: var(--text); }
+.pop-box a:hover, .pop-box a:focus-visible { background: rgba(255, 255, 255, .07); text-decoration: none; outline: none; }
+.pop-box .t { display: block; font-size: 19px; font-weight: 500; }
+.pop-box .d { display: block; font-size: 15px; color: var(--dim); }
+.pop-box .cmd {
+  display: block; margin: 6px 0 4px; padding: 8px 12px; border-radius: 10px; background: #101114;
+  border: 1px solid var(--line); font-size: 15px; color: var(--text); overflow-wrap: anywhere;
+}
+.pop-box .copy.done .d { color: var(--lime); }
 .badges { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px 16px; margin-top: 32px; color: var(--dim); font-size: 18px; }
 .badges .sep { color: var(--lime); font-size: 14px; }
 @media (max-width: 700px) { .hero { padding-top: 56px; } .hero p.lead { font-size: 19px; } }
@@ -354,7 +360,6 @@ footer a:hover { color: var(--text); }
       <a class="opt" href="#receivers">Receivers</a>
       <a class="opt" href="#start">Get started</a>
       <a href="https://github.com/b4sh/rfscan">GitHub</a>
-      <a class="btn sm" href="https://github.com/b4sh/rfscan/releases/latest">Download</a>
     </div>
   </div>
 </nav>
@@ -364,15 +369,11 @@ footer a:hover { color: var(--text); }
     <span class="eyebrow reveal">SDR radio scanner</span>
     <h1 class="reveal">Scan whole bands <span class="g">in seconds.</span></h1>
     <p class="lead reveal"><strong>rfscan</strong> is a fast radio scanner for SDR receivers. It sweeps frequency ranges in wide FFT windows, stops on a signal, plays it (AM, narrowband FM and digital voice) and goes on scanning when the transmission ends. Runs in a terminal, and a web GUI puts it on your phone.</p>
-    <div class="install reveal">
-      <span class="os">Linux · Raspberry Pi</span>
-      <code><span class="p">$ </span>curl -fsSL https://rfscan.sq1kw.info/get.sh | sh</code>
-      <button type="button" aria-label="Copy the install command">Copy</button>
-    </div>
     <div class="cta reveal">
-      <a class="btn primary" href="https://github.com/b4sh/rfscan/releases/latest">
+      <a class="btn primary dl-btn" href="https://github.com/b4sh/rfscan/releases/latest" aria-haspopup="dialog" aria-controls="dl-pop">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 21h16"/></svg>
         Download
+        <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
       </a>
       <a class="btn" href="https://github.com/b4sh/rfscan">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.53-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.4-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z"/></svg>
@@ -694,6 +695,21 @@ footer a:hover { color: var(--text); }
   </div>
 </footer>
 
+<div class="pop" id="dl-pop" role="dialog" aria-modal="true" aria-label="Download rfscan" hidden>
+  <div class="pop-box" tabindex="-1">
+    <span class="h">Download rfscan</span>
+    <a class="copy" href="https://rfscan.sq1kw.info/get.sh">
+      <span class="t">Linux and Raspberry Pi</span>
+      <code class="cmd">curl -fsSL https://rfscan.sq1kw.info/get.sh | sh</code>
+      <span class="d" data-done="Copied: paste it in a terminal">Click to copy, then paste it in a terminal</span>
+    </a>
+    <a href="https://github.com/b4sh/rfscan/releases/latest">
+      <span class="t">Windows</span>
+      <span class="d">The zip from the latest release</span>
+    </a>
+  </div>
+</div>
+
 <script>
 // Command boxes and the receivers table: the fade at the right edge shows while the box can
 // scroll further.
@@ -709,16 +725,37 @@ document.querySelectorAll("pre, .table-wrap").forEach(el => {
   update();
 });
 
-// The install command in the hero: the Copy button puts it on the clipboard.
+// The Download button in the hero opens a window with the systems in the middle of the screen;
+// a click anywhere or Escape closes it. Without JavaScript the button is a plain link to the
+// latest release.
 (() => {
-  const box = document.querySelector(".install");
-  const btn = box.querySelector("button");
-  const cmd = box.querySelector("code").lastChild.textContent.trim();
-  btn.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(cmd); } catch { return; }
-    btn.textContent = "Copied";
-    btn.classList.add("done");
-    setTimeout(() => { btn.textContent = "Copy"; btn.classList.remove("done"); }, 1600);
+  const btn = document.querySelector(".dl-btn");
+  const pop = document.getElementById("dl-pop");
+  let timer;
+  const close = () => { clearTimeout(timer); if (!pop.hidden) { pop.hidden = true; btn.focus(); } };
+  btn.addEventListener("click", e => { e.preventDefault(); e.stopPropagation(); pop.hidden = false; pop.firstElementChild.focus(); });
+  document.addEventListener("click", close);
+  document.addEventListener("keydown", e => { if (e.key === "Escape") close(); });
+  // The Linux item copies the install command, shows that it did and then closes the window. Where
+  // the Clipboard API is not allowed, the command is selected and copied the old way; if that fails
+  // too, the window stays open with the command selected, to be copied by hand.
+  const copy = pop.querySelector(".copy");
+  const hint = copy.querySelector(".d");
+  const text = hint.textContent;
+  copy.addEventListener("click", async e => {
+    e.preventDefault();
+    e.stopPropagation();
+    const cmd = copy.querySelector(".cmd");
+    try { await navigator.clipboard.writeText(cmd.textContent); } catch {
+      getSelection().selectAllChildren(cmd);
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch { }
+      if (!ok) return;
+      getSelection().removeAllRanges();
+    }
+    copy.classList.add("done");
+    hint.textContent = hint.dataset.done;
+    timer = setTimeout(() => { close(); copy.classList.remove("done"); hint.textContent = text; }, 1200);
   });
 })();
 
