@@ -513,13 +513,13 @@ footer a:hover { color: var(--text); }
           <div>
             <div class="k">02</div>
             <h3>Install <strong>rfscan</strong> and start it</h3>
-            <p>Build it on the Pi with the install script, then run it with no local audio and with the web GUI on the home network.</p>
+            <p>Install it on the Pi with one command, together with the receiver drivers, then run it with no local audio and with the web GUI on the home network.</p>
             <p><strong>rfscan</strong> prints the link with its access token. The token is generated once and kept, so a bookmark keeps working.</p>
           </div>
           <div class="art" aria-hidden="true">
             <div class="term">
               <div class="tb"><i></i><i></i><i></i><span>pi@raspberrypi: ~</span></div>
-              <div class="tl"><span class="ln" style="--i:0"><span class="p">$ </span>packaging/linux/install.sh</span><span class="ln" style="--i:1"><span class="c"># builds and installs rfscan</span></span><span class="ln" style="--i:2"><span class="p">$ </span>rfscan --scan-range 144M-146M \</span><span class="ln" style="--i:3">    --local-audio off \</span><span class="ln" style="--i:4">    --web-gui 0.0.0.0:7373</span><span class="ln" style="--i:5"><span class="o">web GUI: http://10.0.0.5:7373/?t=TOKEN</span></span><span class="ln" style="--i:6"><span class="cur"></span></span></div>
+              <div class="tl"><span class="ln" style="--i:0"><span class="p">$ </span>curl -fsSL \</span><span class="ln" style="--i:1">    https://rfscan.sq1kw.info/get.sh | sh</span><span class="ln" style="--i:2"><span class="c"># installs rfscan and the drivers</span></span><span class="ln" style="--i:3"><span class="p">$ </span>rfscan --scan-range 144M-146M \</span><span class="ln" style="--i:4">    --local-audio off \</span><span class="ln" style="--i:5">    --web-gui 0.0.0.0:7373</span><span class="ln" style="--i:6"><span class="o">web GUI: http://10.0.0.5:7373/?t=TOKEN</span></span><span class="ln" style="--i:7"><span class="cur"></span></span></div>
             </div>
           </div>
         </div>
