@@ -112,6 +112,22 @@ nav .links a.btn { opacity: 1; }
 .hero h1 .g { color: var(--lime); display: block; }
 .hero p.lead { font-size: 21px; color: var(--dim); margin: 0 auto 38px; max-width: 37em; }
 .hero .cta { justify-content: center; }
+.install {
+  display: flex; align-items: center; gap: 12px; max-width: 100%; width: max-content; margin: 0 auto 26px;
+  padding: 8px 8px 8px 22px; background: #101114; border: 1px solid var(--line2); border-radius: 999px;
+  font-size: 17px; text-align: left;
+}
+.install .os { flex: none; color: var(--dim); font-size: 15px; }
+.install code { min-width: 0; overflow-x: auto; white-space: nowrap; color: var(--text); font-size: 16px; scrollbar-width: none; }
+.install code::-webkit-scrollbar { display: none; }
+.install code .p { color: var(--lime); user-select: none; }
+.install button {
+  flex: none; padding: 8px 18px; border-radius: 999px; border: 1px solid var(--line2); background: transparent;
+  color: var(--text); font: 500 15px var(--sans); cursor: pointer; transition: background .2s, color .2s;
+}
+.install button:hover { background: var(--text); color: var(--ink); }
+.install button.done { background: var(--lime); border-color: var(--lime); color: var(--ink); }
+@media (max-width: 700px) { .install { border-radius: 18px; flex-wrap: wrap; padding: 12px 14px; } .install .os { width: 100%; } .install code { flex: 1 1 100%; white-space: normal; overflow-wrap: anywhere; line-height: 1.5; } .install button { margin-left: auto; } }
 .badges { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px 16px; margin-top: 32px; color: var(--dim); font-size: 18px; }
 .badges .sep { color: var(--lime); font-size: 14px; }
 @media (max-width: 700px) { .hero { padding-top: 56px; } .hero p.lead { font-size: 19px; } }
@@ -346,6 +362,11 @@ footer a:hover { color: var(--text); }
     <span class="eyebrow reveal">SDR radio scanner</span>
     <h1 class="reveal">Scan whole bands <span class="g">in seconds.</span></h1>
     <p class="lead reveal"><strong>rfscan</strong> is a fast radio scanner for SDR receivers. It sweeps frequency ranges in wide FFT windows, stops on a signal, plays it (AM, narrowband FM and digital voice) and goes on scanning when the transmission ends. Runs in a terminal, and a web GUI puts it on your phone.</p>
+    <div class="install reveal">
+      <span class="os">Linux · Raspberry Pi</span>
+      <code><span class="p">$ </span>curl -fsSL https://rfscan.sq1kw.info/get.sh | sh</code>
+      <button type="button" aria-label="Copy the install command">Copy</button>
+    </div>
     <div class="cta reveal">
       <a class="btn primary" href="https://github.com/b4sh/rfscan/releases/latest">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 21h16"/></svg>
@@ -619,7 +640,7 @@ footer a:hover { color: var(--text); }
     <div class="head-c reveal">
       <span class="eyebrow">Get started</span>
       <h2>Up and scanning in four steps</h2>
-      <p class="sub">On Windows, download the zip from the releases page: <code>rfscan.exe</code> comes with SoapySDR and the receiver drivers. On Linux and the Raspberry Pi, build it from source with Cargo.</p>
+      <p class="sub">On Windows, download the zip from the releases page: <code>rfscan.exe</code> comes with SoapySDR and the receiver drivers. On Linux and the Raspberry Pi, one command installs rfscan and the receiver drivers: <code>curl -fsSL https://rfscan.sq1kw.info/get.sh | sh</code></p>
     </div>
     <div class="steps">
       <div class="step reveal">
@@ -685,6 +706,19 @@ document.querySelectorAll("pre, .table-wrap").forEach(el => {
   addEventListener("resize", update);
   update();
 });
+
+// The install command in the hero: the Copy button puts it on the clipboard.
+(() => {
+  const box = document.querySelector(".install");
+  const btn = box.querySelector("button");
+  const cmd = box.querySelector("code").lastChild.textContent.trim();
+  btn.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(cmd); } catch { return; }
+    btn.textContent = "Copied";
+    btn.classList.add("done");
+    setTimeout(() => { btn.textContent = "Copy"; btn.classList.remove("done"); }, 1600);
+  });
+})();
 
 // The navigation bar gets a bottom line once the page scrolls.
 (() => {
