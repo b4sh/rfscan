@@ -267,7 +267,9 @@ pre .p { color: var(--lime); user-select: none; }
   .slide .k { font-size: 48px; }
   .slide p { font-size: 18px; }
 }
-@media (prefers-reduced-motion: reduce) { .tab.on .bar { animation: none; transform: scaleX(1); } .slide { transition: none; } }
+/* with reduced motion the bar stands full, and an animation that changes nothing still times the slide */
+@keyframes tour-hold { to { transform: scaleX(1); } }
+@media (prefers-reduced-motion: reduce) { .tab.on .bar { animation-name: tour-hold; transform: scaleX(1); } .slide { transition: none; } }
 
 /* Drawings in the tour */
 .g-line { fill: none; stroke: rgba(255, 255, 255, .5); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
