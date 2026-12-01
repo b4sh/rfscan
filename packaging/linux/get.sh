@@ -1,7 +1,7 @@
 #!/bin/sh
 # One-line install of rfscan on Linux with apt (Debian, Ubuntu, Raspberry Pi OS):
 #
-#   curl -fsSL https://raw.githubusercontent.com/b4sh/rfscan/main/packaging/linux/get.sh | sh
+#   curl -fsSL https://rfscan.sq1kw.info/get.sh | sh
 #   ... | sh -s -- --main      the development version (main) without asking
 #
 # It first asks whether to install the latest release or the development version and which
