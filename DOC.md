@@ -189,7 +189,7 @@ When the port is taken (e.g. by another rfscan), rfscan stops with an error; cho
 
 rfscan prints the link at startup. The **Scanner** tab shows the frequency or channel number with its name, the state, the signal level, while scanning the spectrum of the current window and its tuner frequency, and has buttons for pause, skip, exclude (with a note, for good or for 10 / 30 / 60 minutes), undo, squelch, noise reduction and audio. The other tabs:
 
-- **History** and **Activity:** tapping an entry names the channel, sets the `digi` mode, switches its audio recording or excludes it: **10 / 30 / 60 min** at once, **Permanent…** through the sheet with the note and the duration. **Delete…** deletes a saved channel from the channel file and, with **Also delete from Activity**, its activity log entry; for a channel that is not saved it deletes only the activity log entry. The activity log is sorted by tapping a column header.
+- **History** and **Activity:** tapping an entry names the channel, sets the `digi` mode, switches its audio recording, deletes or excludes it. **Exclude** opens the same sheet as on the **Scanner** tab, and **Cancel** there goes back to the channel. **Delete** deletes a saved channel from the channel file and, with **Also delete from Activity**, its activity log entry; for a channel that is not saved it deletes only the activity log entry. The activity log is sorted by tapping a column header.
 - **Exclusions:** tapping one edits its note, keeps a timed one for good or deletes it; a timed one shows the minutes left.
 - **Recordings** (with `--record-dir`): play or delete.
 
@@ -299,7 +299,7 @@ Frequencies you do not want to stop on (interference, digital data, constant car
 433.920       # data bursts
 ```
 
-In the web GUI **Exclude** excludes the current frequency: a sheet asks for an optional note and the duration, and **Exclude ±N channels** also takes the adjacent channels (`--exclude-wide N` on each side, default 2). **Undo** undoes the last exclusion; the file is written at once. A timed exclusion, for 10, 30 or 60 minutes, is not written to the file, ends by itself and is gone after a restart. The **Exclusions** tab lists them (a timed one with the minutes left); tapping one edits its note (only that line's comment in the file changes), keeps a timed one for good (written to the file with its note) or deletes it.
+In the web GUI **Exclude** excludes the current frequency: a sheet asks for an optional note and the duration, and **Also ±N adjacent channels** takes the adjacent channels too (`--exclude-wide N` on each side, default 2; not available for an activity log entry outside the scanned ranges and channels). **Undo** undoes the last exclusion; the file is written at once. A timed exclusion, for 10, 30 or 60 minutes, is not written to the file, ends by itself and is gone after a restart. The **Exclusions** tab lists them (a timed one with the minutes left); tapping one edits its note (only that line's comment in the file changes), keeps a timed one for good (written to the file with its note) or deletes it.
 
 In the TUI `x` and `X` exclude the frequency (with the adjacent channels), a popup asks for the note, `Tab` in it chooses a timed exclusion, and `u` undoes the last one. The `e` screen lists the exclusions (the timed ones first), `Enter` edits a note, `d` removes one and `s` keeps a timed one for good. `--exclude F,...` adds temporary exclusions for this run only. An exclusion applies to the frequency in every range and channel list.
 

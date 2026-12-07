@@ -267,12 +267,9 @@ body.norec [data-l="recs"], body.norec [data-t="recs"] { display: none; }
 .lrow .note { color: var(--hang); flex: 1; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .lrow .br { flex-basis: 100%; height: 0; }
 /* duration of an exclusion: permanent or timed */
-.durs { display: flex; gap: 6px; margin-bottom: 10px; }
-.durs .smallbtn { flex: 1; color: var(--text); }
-.exfor { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; }
-.sheet .exfor .sub { margin-bottom: 6px; }
-.exfor .durs .smallbtn { min-height: 44px; padding: 0 4px; color: var(--danger); border-color: var(--danger); background-color: transparent; }
-.exfor .durs .smallbtn[data-min=""] { flex: 1.5; }
+.durs { display: flex; gap: 6px; }
+.durs .smallbtn { flex: 1; min-height: 44px; padding: 0 4px; color: var(--text); }
+.durs .smallbtn[data-min=""] { flex: 1.5; }
 .durs .smallbtn.on { background-color: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .mode { display: inline-block; width: 38px; text-align: center; font-size: 10px; font-weight: 800; padding: 1px 0; border-radius: 3px; background: var(--card2); color: var(--dim); }
 .mode.digi { color: var(--digi); }
@@ -313,6 +310,10 @@ nav.tabs button.active { color: var(--accent); }
 .switch { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 0 2px; font-weight: 600; }
 .switch[hidden] { display: none; }
 .switch input { width: 22px; height: 22px; accent-color: var(--digi); }
+.switch:has(input:disabled) { color: var(--faint); }
+#exWide { accent-color: var(--accent); }
+/* a button that leads to another sheet */
+.btn .chev { font-size: 22px; font-weight: 400; line-height: 1; margin-top: -3px; }
 
 
 /* large landscape screen */
@@ -514,9 +515,9 @@ body.nolocal #bMute { display: none; }
     <div class="sub" id="exName"></div>
     <input type="text" id="exNote" maxlength="40" placeholder="Note (optional), e.g. interference">
     <div class="durs" id="exDurs"></div>
-    <button class="btn danger" style="width:100%" id="exOne">✕ Exclude</button>
+    <label class="switch" id="exWideRow"><span id="exWideText"></span> <input type="checkbox" id="exWide"></label>
     <div class="row">
-      <button class="btn warn" id="exWide">Exclude ±2 channels</button>
+      <button class="btn danger" id="exDo">✕ Exclude</button>
       <button class="btn" data-close>Cancel</button>
     </div>
   </div>
@@ -545,13 +546,12 @@ body.nolocal #bMute { display: none; }
     <input type="text" id="itName" maxlength="40" placeholder="Channel name">
     <label class="switch">Digital (DSD-FME) <input type="checkbox" id="itDigi"></label>
     <label class="switch">Record audio <input type="checkbox" id="itRec"></label>
-    <button class="btn primary" style="width:100%" id="itSave">Save</button>
-    <div class="exfor">
-      <div class="sub">Exclude for</div>
-      <div class="durs" id="itDurs"></div>
+    <div class="row">
+      <button class="btn primary" id="itSave">Save</button>
+      <button class="btn warn" id="itDelete">Delete <span class="chev" aria-hidden="true">›</span></button>
     </div>
     <div class="row">
-      <button class="btn warn" id="itDelete">Delete…</button>
+      <button class="btn warn" id="itExclude">Exclude <span class="chev" aria-hidden="true">›</span></button>
       <button class="btn" data-close>Cancel</button>
     </div>
   </div>
@@ -849,11 +849,10 @@ function renderHello() {
     if (!Audio_.on) Audio_.start();
     renderControls();
   }
-  $("exWide").textContent = `Exclude ±${h.exclude_wide} channel${h.exclude_wide === 1 ? "" : "s"}`;
+  $("exWideText").textContent = `Also ±${h.exclude_wide} adjacent channel${h.exclude_wide === 1 ? "" : "s"}`;
+  $("exWideRow").hidden = !h.exclude_wide;
   $("exDurs").innerHTML = [null, ...(h.exclude_minutes || [])].map(m =>
     `<button class="smallbtn" data-min="${m ?? ""}">${m ? m + " min" : "Permanent"}</button>`).join("");
-  $("itDurs").innerHTML = [null, ...(h.exclude_minutes || [])].map(m =>
-    `<button class="smallbtn" data-min="${m ?? ""}">${m ? m + " min" : "Permanent…"}</button>`).join("");
   $("about").innerHTML = `rfscan ${esc(h.version)} · AGPL-3.0` +
     (h.source ? ` · <a href="${esc(h.source)}" target="_blank" rel="noopener">source code</a>` : "");
 }
@@ -1294,28 +1293,31 @@ $("cfYes").onclick = () => { closeSheet("confirm"); if (onConfirm) onConfirm($("
 // Exclusion target, taken when the sheet opens (like the x key in the TUI).
 let exTarget = null;
 let exMinutes = null;
+// The sheet that Cancel goes back to: the item sheet, or none from the Scanner tab.
+let exBack = null;
 function setExMinutes(m) {
   exMinutes = m;
   document.querySelectorAll("#exDurs [data-min]").forEach(b => b.classList.toggle("on", (+b.dataset.min || null) === m));
 }
 $("exDurs").onclick = e => { const b = e.target.closest("[data-min]"); if (b) setExMinutes(+b.dataset.min || null); };
-function openExclude(freq, channel, label, name, wide) {
-  exTarget = { freq, channel };
+// `t.channel`: the plan channel; without it the grid is not known, so no adjacent channels.
+function openExclude(t, name, back) {
+  exTarget = { freq: t.freq, channel: t.channel ?? null };
+  exBack = back;
   setExMinutes(null);
-  $("exFreq").textContent = label + " MHz";
+  $("exFreq").textContent = t.label + " MHz";
   $("exName").textContent = name || "";
   $("exNote").value = "";
-  $("exWide").hidden = !wide;
+  $("exWide").checked = false;
+  $("exWide").disabled = exTarget.channel === null;
   openSheet("exSheet");
 }
-function doExclude(wide) {
+$("exDo").onclick = () => {
   if (!exTarget) return;
   const note = $("exNote").value.trim();
-  send({ c: "exclude", freq: exTarget.freq, channel: exTarget.channel, wide, note: note || null, minutes: exMinutes });
+  send({ c: "exclude", ...exTarget, wide: $("exWide").checked, note: note || null, minutes: exMinutes });
   closeSheet("exSheet");
-}
-$("exOne").onclick = () => doExclude(false);
-$("exWide").onclick = () => doExclude(true);
+};
 
 // The item sheet names or excludes a channel (activity and history).
 let itTarget = null;
@@ -1353,19 +1355,11 @@ $("itSave").onclick = () => {
   send({ c: "label", freq: itTarget.freq, name: $("itName").value, digi: $("itDigi").checked });
   closeSheet("itemSheet");
 };
-// A duration excludes at once; "Permanent…" opens the exclude sheet (note, adjacent channels).
-$("itDurs").onclick = e => {
-  const b = e.target.closest("[data-min]");
-  if (!b || !itTarget) return;
+// Cancel in the exclude sheet comes back here, with the fields as they were left.
+$("itExclude").onclick = () => {
+  if (!itTarget) return;
   closeSheet("itemSheet");
-  const minutes = +b.dataset.min || null;
-  if (minutes) {
-    send({ c: "exclude", freq: itTarget.freq, channel: itTarget.channel ?? null, wide: false, note: null, minutes });
-    return;
-  }
-  // A history entry knows its plan channel, so its adjacent channels can be excluded too.
-  const ch = itTarget.channel ?? null;
-  openExclude(itTarget.freq, ch, itTarget.label, itTarget.name, ch !== null);
+  openExclude(itTarget, $("itName").value.trim(), "itemSheet");
 };
 $("itDelete").onclick = () => {
   const t = itTarget; if (!t) return;
@@ -1410,12 +1404,14 @@ $("xsDelete").onclick = () => {
 document.querySelectorAll("nav.tabs button").forEach(b => b.onclick = () => setTab(b.dataset.t));
 document.querySelectorAll(".listtabs button").forEach(b => b.onclick = () => setTab(b.dataset.l));
 document.querySelectorAll(".backdrop").forEach(bd => bd.onclick = e => {
-  if (e.target === bd || e.target.hasAttribute("data-close")) bd.classList.remove("open");
+  if (e.target !== bd && !e.target.hasAttribute("data-close")) return;
+  bd.classList.remove("open");
+  if (bd.id === "exSheet" && exBack) openSheet(exBack);
 });
 
 $("bPause").onclick = () => send({ c: "pause" });
 $("bSkip").onclick = () => send({ c: "skip" });
-$("bExclude").onclick = () => { const L = S.lock; if (L) openExclude(L.freq, L.channel, L.label, L.name, true); };
+$("bExclude").onclick = () => { const L = S.lock; if (L) openExclude(L, L.name, null); };
 $("bUndo").onclick = () => confirmBox("Undo the last exclusion?", "The last exclusion added in this session is removed.", () => send({ c: "undo" }));
 $("bSqUp").onclick = () => send({ c: "squelch", d: 1 });
 $("bSqDown").onclick = () => send({ c: "squelch", d: -1 });

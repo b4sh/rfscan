@@ -121,6 +121,17 @@ impl UiContext {
             .map(|(_, n)| n.as_str())
     }
 
+    /// Plan channel nearest to `hz` within 4 kHz; `None` for a frequency outside the plan.
+    pub(crate) fn channel_near(&self, hz: u64) -> Option<usize> {
+        self.channel_freqs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (i, f.abs_diff(hz)))
+            .filter(|&(_, d)| d <= NAME_TOLERANCE_HZ)
+            .min_by_key(|&(_, d)| d)
+            .map(|(i, _)| i)
+    }
+
     /// Whether the channel file entry nearest to `hz` is in `digi` mode.
     pub(crate) fn digi_near(&self, hz: u64) -> bool {
         let nearest = self

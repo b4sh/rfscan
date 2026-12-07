@@ -1131,6 +1131,8 @@ fn activity_json(ctx: &UiContext) -> Value {
         .map(|r| {
             json!({
                 "freq": r.freq,
+                // For excluding the adjacent channels, as in the history.
+                "channel": ctx.channel_near(r.freq),
                 "label": ctx.freq_label(r.freq),
                 "name": r.name,
                 "mode": r.mode,
@@ -1632,6 +1634,45 @@ mod tests {
             }
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Activity entries carry the plan channel (for excluding the adjacent channels), except
+    /// outside the plan.
+    #[test]
+    fn activity_has_the_plan_channel() {
+        let ctx = crate::ui::test_context();
+        {
+            let mut log = ctx.activity.lock().unwrap();
+            for f in [433_375_000, 145_501_000, 145_600_000] {
+                log.hit(f, crate::plan::Modulation::Nfm);
+            }
+        }
+        let v = activity_json(&ctx);
+        let channel = |f: u64| {
+            let items = v["items"].as_array().unwrap();
+            items.iter().find(|i| i["freq"] == f).unwrap()["channel"].as_u64()
+        };
+        assert_eq!(channel(433_375_000), Some(1));
+        assert_eq!(channel(145_501_000), Some(0));
+        assert_eq!(channel(145_600_000), None);
+    }
+
+    /// The channel sheet leads to the exclude sheet, which alone has the durations and the
+    /// adjacent channels.
+    #[test]
+    fn page_has_one_exclude_sheet() {
+        for id in [
+            "itSave",
+            "itDelete",
+            "itExclude",
+            "exDurs",
+            "exWide",
+            "exDo",
+        ] {
+            let n = INDEX_HTML.matches(&format!("id=\"{id}\"")).count();
+            assert_eq!(n, 1, "{id}");
+        }
+        assert!(!INDEX_HTML.contains("itDurs"));
     }
 
     #[test]
