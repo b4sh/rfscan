@@ -1908,6 +1908,20 @@ mod tests {
                 ..
             }
         ));
+        // A duration tapped in the item sheet; an activity entry has no plan channel.
+        assert!(matches!(
+            serde_json::from_str::<ClientMsg>(
+                r#"{"c":"exclude","freq":145500000,"channel":null,"wide":false,"note":null,"minutes":10}"#,
+            )
+            .unwrap(),
+            ClientMsg::Exclude {
+                freq: 145_500_000,
+                channel: None,
+                wide: false,
+                note: None,
+                minutes: Some(10),
+            }
+        ));
         assert!(matches!(
             serde_json::from_str::<ClientMsg>(r#"{"c":"nr_step","d":-1}"#).unwrap(),
             ClientMsg::NrStep { d: -1 }

@@ -189,7 +189,7 @@ When the port is taken (e.g. by another rfscan), rfscan stops with an error; cho
 
 rfscan prints the link at startup. The **Scanner** tab shows the frequency or channel number with its name, the state, the signal level, while scanning the spectrum of the current window and its tuner frequency, and has buttons for pause, skip, exclude (with a note, for good or for 10 / 30 / 60 minutes), undo, squelch, noise reduction and audio. The other tabs:
 
-- **History** and **Activity:** tapping an entry names the channel, sets the `digi` mode, switches its audio recording or excludes it. An activity entry can also be deleted, and the activity log is sorted by tapping a column header.
+- **History** and **Activity:** tapping an entry names the channel, sets the `digi` mode, switches its audio recording or excludes it: **10 / 30 / 60 min** at once, **Permanent…** through the sheet with the note and the duration. An activity entry can also be deleted, and the activity log is sorted by tapping a column header.
 - **Exclusions:** tapping one edits its note, keeps a timed one for good or deletes it; a timed one shows the minutes left.
 - **Recordings** (with `--record-dir`): play or delete.
 
