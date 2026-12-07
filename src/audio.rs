@@ -20,6 +20,11 @@ const BUFFER_S: f64 = 0.5;
 /// Prefill after the buffer runs empty.
 const PREFILL_S: f64 = 0.05;
 
+/// The prefill in buffer samples (all channels).
+pub fn prefill_samples(rate: f64, channels: usize) -> usize {
+    (PREFILL_S * rate) as usize * channels
+}
+
 pub struct AudioOut {
     /// The sound card stream, or the mixer clock with `--local-audio off`.
     _stream: Option<cpal::Stream>,
@@ -28,7 +33,8 @@ pub struct AudioOut {
     pub channels: usize,
     pub device: String,
     pub underruns: Arc<AtomicU64>,
-    /// Set by the DSP thread during an activity (for counting underruns).
+    /// Set by the DSP thread during an activity, once its audio has filled the buffer to the
+    /// prefill (for counting underruns).
     pub active: Arc<AtomicBool>,
     /// Mute (`m` key in the TUI): the output plays silence, the buffer keeps draining.
     pub muted: Arc<AtomicBool>,
@@ -409,7 +415,7 @@ impl AudioOut {
                 active: active.clone(),
                 muted: muted.clone(),
             },
-            prefill: (PREFILL_S * rate) as usize * channels,
+            prefill: prefill_samples(rate, channels),
             channels,
             primed: false,
             vprimed: false,
@@ -452,5 +458,80 @@ impl AudioOut {
             rec: rec_rx,
             playback: play_tx,
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The mixer of a mono output at 48 kHz without a sound card: the test calls it when the
+    /// card would.
+    pub(crate) struct TestOutput {
+        mixer: Mixer,
+        shared: Shared,
+    }
+
+    impl TestOutput {
+        pub(crate) fn new(rx: rtrb::Consumer<f32>, active: Arc<AtomicBool>) -> Self {
+            let (mixer, shared) = mixer(rx, active, prefill_samples(SILENT_RATE, 1));
+            TestOutput { mixer, shared }
+        }
+
+        /// One callback of the sound card. Returns the played samples.
+        pub(crate) fn callback(&mut self, samples: usize) -> Vec<f32> {
+            let mut out = vec![0.0f32; samples];
+            self.mixer.fill(&mut out);
+            out
+        }
+
+        pub(crate) fn underruns(&self) -> u64 {
+            self.shared.underruns.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A mono mixer without the voice and the taps.
+    fn mixer(rx: rtrb::Consumer<f32>, active: Arc<AtomicBool>, prefill: usize) -> (Mixer, Shared) {
+        let (_vtx, vrx) = rtrb::RingBuffer::new(8);
+        let shared = Shared {
+            underruns: Arc::new(AtomicU64::new(0)),
+            active,
+            muted: Arc::new(AtomicBool::new(false)),
+        };
+        let m = Mixer {
+            rx,
+            voice: VoiceBuffer {
+                rx: vrx,
+                prefill: 4,
+                max: 8,
+            },
+            shared: shared.clone(),
+            prefill,
+            channels: 1,
+            primed: false,
+            vprimed: false,
+            web: None,
+            rec: None,
+            playback: None,
+        };
+        (m, shared)
+    }
+
+    /// The buffer running empty counts an underrun only while the activity flag is set.
+    #[test]
+    fn underrun_counted_only_with_the_flag_set() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(64);
+        let (mut m, shared) = mixer(rx, Arc::new(AtomicBool::new(false)), 4);
+        let mut out = [0.0f32; 8];
+        for active in [false, true] {
+            shared.active.store(active, Ordering::Relaxed);
+            for _ in 0..6 {
+                tx.push(0.5).unwrap();
+            }
+            // Primed and played, then the buffer runs empty in the next callback.
+            m.fill(&mut out[..4]);
+            m.fill(&mut out);
+        }
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), 1);
     }
 }

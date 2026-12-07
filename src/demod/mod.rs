@@ -606,6 +606,7 @@ pub fn spawn_worker(
     let fade_len = (FADE_S as f64 * AUDIO_RATE) as usize;
     // The audio buffer should not grow beyond about 0.25 s (SDR and sound card clock drift).
     let max_fill = (0.25 * cfg.output_rate) as usize * cfg.output_channels;
+    let prefill = crate::audio::prefill_samples(cfg.output_rate, cfg.output_channels);
 
     let handle = std::thread::Builder::new()
         .name("rfscan-dsp".into())
@@ -639,12 +640,22 @@ pub fn spawn_worker(
             // Start messages so far (the scanner counts them the same way).
             let mut activity: u64 = 0;
 
+            // The current activity has sent audio and the output buffer has reached the prefill:
+            // only then the output counts an empty buffer as an underrun. Until the delay line
+            // fills the new activity is silent on purpose, while the rest of the previous one
+            // may still be playing. When the new audio comes just before that rest ends, it
+            // plays without the prefill and the buffer may run empty: the end of the pause, not
+            // an underrun. The output then collects the prefill as at any start.
+            let mut playing = false;
+
             // Sends a 48 kHz sample to the sound card output (through the resampler), without
-            // blocking.
+            // blocking. Returns whether a sample reached the output buffer and the buffer holds
+            // at least the prefill.
             let emit = |y: f32,
                         audio: &mut rtrb::Producer<f32>,
                         out_rs: &mut Resampler,
                         dropped: &mut u64| {
+                let mut filled = false;
                 out_rs.push(y, |s| {
                     let used = audio.buffer().capacity() - audio.slots();
                     if used >= max_fill || audio.slots() < cfg.output_channels {
@@ -654,7 +665,9 @@ pub fn spawn_worker(
                     for _ in 0..cfg.output_channels {
                         let _ = audio.push(s);
                     }
+                    filled = used + cfg.output_channels >= prefill;
                 });
+                filled
             };
 
             loop {
@@ -713,13 +726,15 @@ pub fn spawn_worker(
                                     delay_pos = (delay_pos + 1) % delay.len();
                                     if delay_fill < delay.len() {
                                         delay_fill += 1;
-                                    } else {
-                                        emit(
-                                            dsp.finish(old),
-                                            &mut audio,
-                                            &mut out_rs,
-                                            &mut dropped,
-                                        );
+                                    } else if emit(
+                                        dsp.finish(old),
+                                        &mut audio,
+                                        &mut out_rs,
+                                        &mut dropped,
+                                    ) && !playing
+                                    {
+                                        playing = true;
+                                        audio_active.store(true, Ordering::Relaxed);
                                     }
                                 });
                             };
@@ -803,7 +818,9 @@ pub fn spawn_worker(
                             // Local audio is silent, the stream goes to DSD-FME.
                             Modulation::Digi => to_48k = Resampler::new(rate, DIGI_RATE),
                         }
-                        audio_active.store(mode != Modulation::Digi, Ordering::Relaxed);
+                        // Set when the audio fills the output buffer to the prefill (digi: never).
+                        playing = false;
+                        audio_active.store(false, Ordering::Relaxed);
                     }
                     Ctrl::Stop { at, tail_from } => {
                         // The tail (noise after the signal disappeared) is the newest samples
@@ -854,6 +871,7 @@ pub fn spawn_worker(
                             last_frozen = dsp.frozen_samples;
                             reported_samples = audio_samples;
                         }
+                        playing = false;
                         audio_active.store(false, Ordering::Relaxed);
                     }
                 }
@@ -1341,6 +1359,301 @@ mod tests {
             }
         }
         assert!(levels.iter().all(|l| l.activity == 1 || l.activity == 2));
+    }
+
+    /// The DSP thread with an IQ ring, a 1-channel audio ring at 48 kHz and the activity flag of
+    /// the audio output.
+    struct TestWorker {
+        ctrl: Option<crossbeam_channel::Sender<Ctrl>>,
+        iq: rtrb::Producer<Complex<f32>>,
+        audio: rtrb::Consumer<f32>,
+        active: Arc<AtomicBool>,
+        reports: Receiver<Report>,
+        handle: Option<JoinHandle<()>>,
+        input: Vec<Complex<f32>>,
+        pushed: u64,
+    }
+
+    const TW_FS: f64 = 2_400_000.0;
+    const TW_BLOCK: usize = 2400;
+
+    impl TestWorker {
+        fn new() -> Self {
+            let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+            let (report_tx, report_rx) = crossbeam_channel::bounded(64);
+            let (level_tx, _level_rx) = crossbeam_channel::unbounded();
+            let (iq_tx, iq_rx) = rtrb::RingBuffer::new(16 * TW_BLOCK);
+            let (audio_tx, audio_rx) = rtrb::RingBuffer::new(48_000);
+            let active = Arc::new(AtomicBool::new(false));
+            let handle = spawn_worker(
+                WorkerConfig {
+                    sample_rate: TW_FS,
+                    widths: vec![(12_500.0, 12_500.0)],
+                    meas_block: TW_BLOCK,
+                    levels: level_tx,
+                    deemph_us: None,
+                    audio: AudioDspConfig {
+                        band: None,
+                        agc: false,
+                        agc_target_db: -20.0,
+                        agc_target_am_db: -20.0,
+                        agc_max_gain_db: 30.0,
+                    },
+                    output_rate: AUDIO_RATE,
+                    output_channels: 1,
+                    tail_max_s: 0.02,
+                    digi_gain: 1.0,
+                    nr: Arc::new(AtomicBool::new(false)),
+                    nr_strength: Arc::new(AtomicU32::new(50)),
+                },
+                ctrl_rx,
+                iq_rx,
+                audio_tx,
+                active.clone(),
+                report_tx,
+                None,
+            )
+            .unwrap();
+            TestWorker {
+                ctrl: Some(ctrl_tx),
+                iq: iq_tx,
+                audio: audio_rx,
+                active,
+                reports: report_rx,
+                handle: Some(handle),
+                input: signal(TW_FS, TW_BLOCK, &[(101_000.0, 0.1)], 0.01, 0.0),
+                pushed: 0,
+            }
+        }
+
+        fn send(&self, m: Ctrl) {
+            self.ctrl.as_ref().unwrap().send(m).unwrap();
+        }
+
+        fn start(&self, mode: Modulation) {
+            self.send(Ctrl::Start {
+                at: self.pushed,
+                freq: 430_100_000,
+                offset_hz: 100_000.0,
+                mode,
+                bw: 12_500.0,
+                meas_bw: 12_500.0,
+            });
+        }
+
+        fn stop(&self) {
+            self.send(Ctrl::Stop {
+                at: self.pushed,
+                tail_from: self.pushed,
+            });
+        }
+
+        /// Pushes one block (1 ms) and waits until the thread has processed it.
+        fn block(&mut self) {
+            self.blocks(1);
+        }
+
+        /// Pushes blocks (at most 16) and waits until the thread has processed them.
+        fn blocks(&mut self, n: usize) {
+            for _ in 0..n {
+                for &x in &self.input {
+                    self.iq.push(x).unwrap();
+                }
+            }
+            self.pushed += (n * TW_BLOCK) as u64;
+            let t = std::time::Instant::now();
+            while self.iq.slots() < self.iq.buffer().capacity() {
+                assert!(t.elapsed() < Duration::from_secs(5), "IQ not consumed");
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+
+        /// Takes the audio samples sent so far.
+        fn take_audio(&mut self) -> usize {
+            let n = self.audio.slots();
+            self.audio.read_chunk(n).unwrap().commit_all();
+            n
+        }
+
+        fn active(&self) -> bool {
+            self.active.load(Ordering::Relaxed)
+        }
+
+        /// Stop, and waits until the thread has handled it: the report of the activity comes
+        /// after the rest of its audio, then the flag is cleared.
+        fn stop_and_wait(&self) {
+            while self.reports.try_recv().is_ok() {}
+            self.stop();
+            self.reports
+                .recv_timeout(Duration::from_secs(5))
+                .expect("no report after Stop");
+            let t = std::time::Instant::now();
+            while self.active() {
+                assert!(t.elapsed() < Duration::from_secs(5), "flag not cleared");
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+
+        /// Blocks of an activity until the flag is set: exactly when its audio has come and the
+        /// buffer (`rest`: samples of the previous activity in it) holds the prefill. Returns
+        /// the number of blocks to the first audio.
+        fn until_active(&mut self, rest: usize) -> usize {
+            let prefill = crate::audio::prefill_samples(AUDIO_RATE, 1);
+            let mut first = None;
+            for i in 1..=200 {
+                self.block();
+                let level = self.audio.slots();
+                if level > rest {
+                    first.get_or_insert(i);
+                }
+                let want = level > rest && level >= prefill;
+                assert_eq!(self.active(), want, "block {i}, {level} samples");
+                if want {
+                    return first.unwrap_or(i);
+                }
+            }
+            panic!("the flag is not set");
+        }
+    }
+
+    impl Drop for TestWorker {
+        fn drop(&mut self) {
+            self.ctrl.take();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// The activity flag of the audio output is set when the audio of an activity has filled
+    /// the buffer to the prefill, not by Start, and cleared by Stop, also when the next activity
+    /// starts at once.
+    #[test]
+    fn worker_audio_flag_set_by_prefill() {
+        let mut w = TestWorker::new();
+        w.block();
+        w.start(Modulation::Nfm);
+        // The delay line (fade + tail) and the filter warm-up: tens of milliseconds.
+        let first = w.until_active(0);
+        assert!(first > 10, "audio after {first} blocks");
+        // Set for the rest of the activity, also with a low buffer.
+        for _ in 0..20 {
+            w.take_audio();
+            w.block();
+            assert!(w.active());
+        }
+        w.take_audio();
+        w.stop_and_wait();
+        // A quick return: the rest of the previous activity, sent at Stop, is in the buffer.
+        let rest = w.audio.slots();
+        assert!(rest > 0, "no rest of the previous activity");
+        w.start(Modulation::Nfm);
+        let first = w.until_active(rest);
+        assert!(first > 10, "audio after {first} blocks");
+        // With more than the prefill left the flag still waits for the new audio.
+        w.stop_and_wait();
+        let rest = w.audio.slots();
+        assert!(rest > crate::audio::prefill_samples(AUDIO_RATE, 1));
+        w.start(Modulation::Nfm);
+        let first = w.until_active(rest);
+        assert!(first > 10, "audio after {first} blocks");
+    }
+
+    /// Digi sends no local audio and never sets the flag.
+    #[test]
+    fn worker_audio_flag_never_set_in_digi() {
+        let mut w = TestWorker::new();
+        w.start(Modulation::Digi);
+        for _ in 0..200 {
+            w.block();
+            assert!(!w.active());
+        }
+        assert_eq!(w.take_audio(), 0);
+        w.stop();
+        w.block();
+        assert!(!w.active());
+    }
+
+    /// The DSP thread and the mixer of the output in step: the sound card takes 10 ms of audio
+    /// every 10 ms of the IQ stream. The times are exact, no matter how fast the test runs.
+    struct Chain {
+        w: TestWorker,
+        out: crate::audio::tests::TestOutput,
+        ms: usize,
+    }
+
+    impl Chain {
+        const CALLBACK_MS: usize = 10;
+
+        fn new() -> Self {
+            let mut w = TestWorker::new();
+            let (_, unused) = rtrb::RingBuffer::new(1);
+            let rx = std::mem::replace(&mut w.audio, unused);
+            let out = crate::audio::tests::TestOutput::new(rx, w.active.clone());
+            Chain { w, out, ms: 0 }
+        }
+
+        /// Time passes, with the receiver sending samples to the DSP thread or not. Returns the
+        /// number of callbacks that played something.
+        fn run(&mut self, ms: usize, iq: bool) -> usize {
+            let mut played = 0;
+            let end = self.ms + ms;
+            while self.ms < end {
+                // To the next callback, or to the end.
+                let step = (Self::CALLBACK_MS - self.ms % Self::CALLBACK_MS).min(end - self.ms);
+                if iq {
+                    self.w.blocks(step);
+                }
+                self.ms += step;
+                if self.ms.is_multiple_of(Self::CALLBACK_MS) {
+                    let n = (AUDIO_RATE / 1000.0) as usize * Self::CALLBACK_MS;
+                    played += usize::from(self.out.callback(n).iter().any(|&s| s != 0.0));
+                }
+            }
+            played
+        }
+    }
+
+    /// A flapping signal: the pauses of every length around the time in which the rest of the
+    /// previous activity plays out. The new audio then comes just before the buffer runs empty
+    /// and plays without the prefill; running empty is not an underrun.
+    #[test]
+    fn flapping_signal_counts_no_underruns() {
+        let mut c = Chain::new();
+        let mut counted = Vec::new();
+        for pause in 30..=80 {
+            let before = c.out.underruns();
+            c.w.start(Modulation::Nfm);
+            assert!(c.run(153, true) > 0, "nothing played");
+            c.w.stop_and_wait();
+            c.run(pause, false);
+            if c.out.underruns() > before {
+                counted.push(pause);
+            }
+        }
+        assert!(
+            counted.is_empty(),
+            "underruns before the pauses {counted:?} ms"
+        );
+    }
+
+    /// The audio missing in the middle of an activity is still counted, once per gap, in a
+    /// first activity and after a quick return.
+    #[test]
+    fn missing_audio_counts_underruns() {
+        let mut c = Chain::new();
+        for activity in 0..2 {
+            c.w.start(Modulation::Nfm);
+            c.run(300, true);
+            for gap in 1..=2 {
+                c.run(150, false);
+                assert_eq!(c.out.underruns(), activity * 2 + gap);
+                c.run(200, true);
+            }
+            c.w.stop_and_wait();
+            c.run(60, false);
+        }
+        assert_eq!(c.out.underruns(), 4);
     }
 
     /// Throughput of the old and the new channelizer at 6 MSps (`cargo test --release --
