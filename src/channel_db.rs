@@ -273,6 +273,30 @@ pub fn set_off(path: &Path, freqs: &[u64], tolerance: f64, off: bool) -> Result<
     rewrite_many(path, freqs, tolerance, &[], |e| e.off = off).map(|_| ())
 }
 
+/// Deletes the entry nearest to `freq` within `tolerance` Hz from the file `path`: its whole line,
+/// and any later line of the same frequency (skipped until now, it would apply instead); all
+/// other lines stay. Returns the frequency of the deleted entry.
+pub fn delete_entry(path: &Path, freq: u64, tolerance: f64) -> Result<u64, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read channel file {}: {e}", path.display()))?;
+    let (entries, _) = parse_file(&text);
+    let deleted = nearest(&entries, freq, tolerance)
+        .ok_or_else(|| "the channel is not in the channel file".to_string())?
+        .freq;
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(body) => ("\u{feff}", body),
+        None => ("", text.as_str()),
+    };
+    let mut out = String::with_capacity(text.len());
+    out.push_str(bom);
+    out.extend(
+        body.split_inclusive('\n')
+            .filter(|l| !matches!(parse_line(l, 0), Ok(Some(e)) if e.freq == deleted)),
+    );
+    write_atomic(path, &out)?;
+    Ok(deleted)
+}
+
 /// Changes the entry nearest to `freq` within `tolerance` Hz with `change`, or appends a new
 /// entry changed the same way; all other lines stay. Atomic write (temporary file + rename).
 fn rewrite(
@@ -471,6 +495,29 @@ mod tests {
         assert_eq!(e[0].name.as_deref(), Some("DMR \"Repeater\""));
         assert_eq!(e[0].mode, Some(Modulation::Digi));
         assert_eq!(e[1].bw, Some(10_000));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Deleting removes the line and its duplicates; comments and other lines stay.
+    #[test]
+    fn delete_entry_removes_only_its_lines() {
+        let dir = std::env::temp_dir().join(format!("rfscan-cdb-del-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        std::fs::write(
+            &path,
+            "\u{feff}145.500 rec \"CALLING\"  # mine\r\n# 145.500 note\r\nbad line\r\n145.5 \"AGAIN\"\r\n145.5125 \"NEXT\"",
+        )
+        .unwrap();
+        assert_eq!(
+            delete_entry(&path, 145_501_000, 4_000.0).unwrap(),
+            145_500_000
+        );
+        let left = "\u{feff}# 145.500 note\r\nbad line\r\n145.5125 \"NEXT\"";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+        // No entry there any more: an error, and the file stays.
+        assert!(delete_entry(&path, 145_500_000, 4_000.0).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

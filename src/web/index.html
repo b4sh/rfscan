@@ -273,7 +273,6 @@ body.norec [data-l="recs"], body.norec [data-t="recs"] { display: none; }
 .sheet .exfor .sub { margin-bottom: 6px; }
 .exfor .durs .smallbtn { min-height: 44px; padding: 0 4px; color: var(--danger); border-color: var(--danger); background-color: transparent; }
 .exfor .durs .smallbtn[data-min=""] { flex: 1.5; }
-#itDelete[hidden] + .btn { grid-column: 1 / -1; }
 .durs .smallbtn.on { background-color: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .mode { display: inline-block; width: 38px; text-align: center; font-size: 10px; font-weight: 800; padding: 1px 0; border-radius: 3px; background: var(--card2); color: var(--dim); }
 .mode.digi { color: var(--digi); }
@@ -312,6 +311,7 @@ nav.tabs button.active { color: var(--accent); }
 .sheet input[type=text] { width: 100%; min-height: 44px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 16px; padding: 0 12px; margin-bottom: 10px; }
 .sheet .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
 .switch { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 0 2px; font-weight: 600; }
+.switch[hidden] { display: none; }
 .switch input { width: 22px; height: 22px; accent-color: var(--digi); }
 
 
@@ -545,13 +545,13 @@ body.nolocal #bMute { display: none; }
     <input type="text" id="itName" maxlength="40" placeholder="Channel name">
     <label class="switch">Digital (DSD-FME) <input type="checkbox" id="itDigi"></label>
     <label class="switch">Record audio <input type="checkbox" id="itRec"></label>
-    <button class="btn primary" style="width:100%" id="itSave">Save channel</button>
+    <button class="btn primary" style="width:100%" id="itSave">Save</button>
     <div class="exfor">
       <div class="sub">Exclude for</div>
       <div class="durs" id="itDurs"></div>
     </div>
     <div class="row">
-      <button class="btn warn" id="itDelete" hidden>Delete from log</button>
+      <button class="btn warn" id="itDelete">Delete…</button>
       <button class="btn" data-close>Cancel</button>
     </div>
   </div>
@@ -575,6 +575,7 @@ body.nolocal #bMute { display: none; }
   <div class="sheet">
     <h3 id="cfTitle"></h3>
     <div class="sub" id="cfText"></div>
+    <label class="switch" id="cfOpt" hidden><span id="cfOptText"></span> <input type="checkbox" id="cfCheck"></label>
     <div class="row">
       <button class="btn danger" id="cfYes">Yes</button>
       <button class="btn" data-close>No</button>
@@ -1278,8 +1279,17 @@ setInterval(() => { if (activityVisible()) send({ c: "activity" }); }, 5000);
 function openSheet(id) { $(id).classList.add("open"); }
 function closeSheet(id) { $(id).classList.remove("open"); }
 let onConfirm = null;
-function confirmBox(title, text, yes) { $("cfTitle").textContent = title; $("cfText").textContent = text; onConfirm = yes; openSheet("confirm"); }
-$("cfYes").onclick = () => { closeSheet("confirm"); if (onConfirm) onConfirm(); };
+// `option`: the text of a checkbox, off at first; `yes` gets its state.
+function confirmBox(title, text, yes, option) {
+  $("cfTitle").textContent = title;
+  $("cfText").textContent = text;
+  $("cfOpt").hidden = !option;
+  $("cfOptText").textContent = option || "";
+  $("cfCheck").checked = false;
+  onConfirm = yes;
+  openSheet("confirm");
+}
+$("cfYes").onclick = () => { closeSheet("confirm"); if (onConfirm) onConfirm($("cfCheck").checked); };
 
 // Exclusion target, taken when the sheet opens (like the x key in the TUI).
 let exTarget = null;
@@ -1309,10 +1319,9 @@ $("exWide").onclick = () => doExclude(true);
 
 // The item sheet names or excludes a channel (activity and history).
 let itTarget = null;
-function openItem(t, info, activity) {
+function openItem(t, info) {
   itTarget = t;
-  $("itDelete").hidden = !activity;
-  $("itFreq").textContent = t.label + " MHz";
+  $("itFreq").textContent = `Save Channel ${t.label} MHz`;
   $("itInfo").textContent = info;
   $("itName").value = t.name || "";
   $("itDigi").checked = t.mode === "DIGI";
@@ -1325,13 +1334,14 @@ $("itRec").onchange = () => {
   const on = $("itRec").checked;
   if (!S.hello || !S.hello.rec) { $("itRec").checked = !on; toast("recording needs --record-dir"); return; }
   itTarget.rec = on;
+  itTarget.saved = on || !!itTarget.name || itTarget.mode === "DIGI";
   send({ c: "rec", freq: itTarget.freq, on });
 };
 $("activityList").onclick = e => {
   const h = e.target.closest("[data-sort]"); if (h) { setActSort(h.dataset.sort); return; }
   const it = e.target.closest("[data-a]"); if (!it) return;
   const a = actView[+it.dataset.a]; if (!a) return;
-  openItem(a, `total ${a.total} · ${a.hits} hits · last ${a.last}`, true);
+  openItem(a, `total ${a.total} · ${a.hits} hits · last ${a.last}`);
 };
 $("historyList").onclick = e => {
   const it = e.target.closest("[data-h]"); if (!it) return;
@@ -1360,7 +1370,13 @@ $("itDurs").onclick = e => {
 $("itDelete").onclick = () => {
   const t = itTarget; if (!t) return;
   closeSheet("itemSheet");
-  confirmBox(`Delete ${t.label} from the activity log?`, "Its total time and hits are removed and the file is saved. This cannot be undone.", () => send({ c: "delete_activity", freq: t.freq }));
+  // Delete undoes Save; a channel that is not saved has only its activity log entry.
+  if (t.saved) {
+    confirmBox(`Delete channel ${t.label} MHz?`, "Its name and settings are removed from the channel file. Recordings stay. This cannot be undone.",
+      activity => send({ c: "delete_channel", freq: t.freq, activity }), "Also delete from Activity");
+    return;
+  }
+  confirmBox(`Delete ${t.label} MHz from Activity?`, "Its total time and hits are removed and the file is saved. This cannot be undone.", () => send({ c: "delete_activity", freq: t.freq }));
 };
 // The exclusion sheet edits the note, keeps a timed exclusion or deletes it.
 let xsTarget = null;

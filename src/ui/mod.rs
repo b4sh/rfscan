@@ -161,6 +161,26 @@ impl UiContext {
         Ok(written)
     }
 
+    /// Whether the channel at `hz` is saved: named, `digi` or `rec` in the channel file.
+    pub(crate) fn saved_near(&self, hz: u64) -> bool {
+        self.name_near(hz).is_some() || self.digi_near(hz) || self.rec_near(hz)
+    }
+
+    /// Deletes the channel nearest to `freq` from the channel file: its name, `digi` and `rec`
+    /// are gone at once. Returns the frequency of the deleted entry.
+    pub(crate) fn delete_channel(&mut self, freq: u64) -> Result<u64, String> {
+        let Some(path) = &self.channels_path else {
+            return Err("no channel file path (use --channels-file)".into());
+        };
+        let deleted = crate::channel_db::delete_entry(path, freq, NAME_TOLERANCE_HZ as f64)?;
+        self.set_name(deleted, None);
+        self.digi_db.retain(|&f| f != deleted);
+        if let Ok(mut list) = self.rec_list.lock() {
+            list.retain(|&f| f != deleted);
+        }
+        Ok(deleted)
+    }
+
     /// Whether the channel at `hz` is marked `rec` (its audio is recorded).
     pub(crate) fn rec_near(&self, hz: u64) -> bool {
         self.rec_list

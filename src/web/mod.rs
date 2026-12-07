@@ -518,6 +518,11 @@ enum ClientMsg {
         name: String,
         digi: bool,
     },
+    /// Delete a channel from the channel file, with `activity` also from the activity log.
+    DeleteChannel {
+        freq: u64,
+        activity: bool,
+    },
     /// Audio recording of a channel on or off (`rec` in the channel file).
     Rec {
         freq: u64,
@@ -664,6 +669,32 @@ fn handle(hub: &Hub, cmd: ClientMsg) -> Option<Value> {
                 }
                 Err(e) => return Some(error_json(&e)),
             }
+        }
+        ClientMsg::DeleteChannel { freq, activity } => {
+            let was = ctx.digi_near(freq);
+            let deleted = match ctx.delete_channel(freq) {
+                Ok(f) => f,
+                Err(e) => return Some(error_json(&e)),
+            };
+            if was {
+                send(Command::SetDigi {
+                    freq: deleted,
+                    digi: false,
+                });
+            }
+            let log = if activity {
+                ctx.delete_activity(freq)
+            } else {
+                Ok(())
+            };
+            let reply = match log {
+                Ok(()) => activity_json(&ctx),
+                Err(e) => error_json(&e),
+            };
+            hub.send(scan_list_json(&ctx));
+            drop(ctx);
+            resend_history(hub);
+            return Some(reply);
         }
         ClientMsg::Rec { freq, on } => {
             if let Err(e) = ctx.set_rec(freq, on) {
@@ -1080,6 +1111,7 @@ fn history_item_json(ctx: &UiContext, h: &HistoryItem) -> Value {
         "name": ctx.names.get(h.channel).cloned().flatten(),
         "mode": h.mode.name(),
         "rec": ctx.rec_near(h.freq),
+        "saved": ctx.saved_near(h.freq),
         "snr": round1(h.peak_snr_db),
         "rssi": round1(h.peak_rssi_db),
         "dur": format_duration(h.duration),
@@ -1103,6 +1135,7 @@ fn activity_json(ctx: &UiContext) -> Value {
                 "name": r.name,
                 "mode": r.mode,
                 "rec": r.rec,
+                "saved": ctx.saved_near(r.freq),
                 "total": seconds(r.total),
                 "session": seconds(r.session),
                 // Seconds for sorting in the browser.
@@ -1569,6 +1602,37 @@ fn local_ip() -> Option<std::net::IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deleted channel loses its name, `digi` and `rec` at once; others stay saved.
+    #[test]
+    fn deleted_channel_is_not_saved() {
+        let dir = std::env::temp_dir().join(format!("rfscan-delch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("channels.txt");
+        std::fs::write(&path, "145.500 digi rec \"CALLING\"\n433.375 rec\n").unwrap();
+        let mut ctx = crate::ui::test_context();
+        ctx.channels_path = Some(path.clone());
+        ctx.digi_db = vec![145_500_000];
+        ctx.rec_list.lock().unwrap().push(145_500_000);
+        assert!(ctx.saved_near(145_500_000) && ctx.saved_near(433_375_000));
+        assert!(!ctx.saved_near(433_500_000));
+        assert_eq!(ctx.delete_channel(145_500_000), Ok(145_500_000));
+        assert!(!ctx.saved_near(145_500_000) && ctx.saved_near(433_375_000));
+        assert_eq!(ctx.names[0], None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "433.375 rec\n");
+        assert!(ctx.delete_channel(145_500_000).is_err());
+        assert!(matches!(
+            serde_json::from_str::<ClientMsg>(
+                r#"{"c":"delete_channel","freq":145500000,"activity":true}"#
+            )
+            .unwrap(),
+            ClientMsg::DeleteChannel {
+                freq: 145_500_000,
+                activity: true
+            }
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn token_is_created_once_and_reused() {
