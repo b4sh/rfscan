@@ -267,8 +267,8 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
-/// Confirmation on the activity screen: clearing the log (`[c] clear`) or deleting one entry
-/// (`[d] delete`).
+/// Confirmation of clearing the activity log (`[c] clear`) or of deleting a channel, an activity
+/// log entry, an exclusion or recordings (`[d] delete`, `[D] delete all`).
 fn confirm_popup(
     f: &mut Frame,
     area: Rect,
@@ -276,6 +276,12 @@ fn confirm_popup(
     action: super::ConfirmAction,
     error: Option<&str>,
 ) {
+    let name_of = |freq| {
+        app.ctx
+            .name_near(freq)
+            .map(|n| format!(" {n}"))
+            .unwrap_or_default()
+    };
     let (title, what) = match action {
         super::ConfirmAction::Clear => (
             " clear the activity log ".to_string(),
@@ -319,19 +325,37 @@ fn confirm_popup(
                 ),
             )
         }
-        super::ConfirmAction::Delete(freq) => {
-            let name = app
-                .ctx
-                .name_near(freq)
-                .map(|n| format!(" {n}"))
-                .unwrap_or_default();
-            (
-                format!(" delete {} MHz{name} ", app.ctx.freq_label(freq)),
-                "Its time and hits will be removed and the file saved.".to_string(),
-            )
-        }
+        super::ConfirmAction::Delete(freq) => (
+            format!(" delete {} MHz from Activity ", app.ctx.freq_label(freq)),
+            "Its time and hits will be removed and the file saved.".to_string(),
+        ),
+        super::ConfirmAction::DeleteChannel { freq, .. } => (
+            format!(
+                " delete channel {} MHz{} ",
+                app.ctx.freq_label(freq),
+                name_of(freq)
+            ),
+            "Name and settings will be removed from the channel file.".to_string(),
+        ),
+        super::ConfirmAction::DeleteExclusion { freq, timed } => (
+            format!(
+                " delete exclusion {} MHz{} ",
+                app.ctx.freq_label(freq),
+                name_of(freq)
+            ),
+            if timed {
+                "The timed exclusion ends now.".to_string()
+            } else {
+                "The entry will be removed from the exclusion file.".to_string()
+            },
+        ),
     };
-    let rect = centered(area, 60, 7);
+    // A saved channel has two more lines: the recordings and the `[Tab]` option.
+    let option = match action {
+        super::ConfirmAction::DeleteChannel { activity, .. } => Some(activity),
+        _ => None,
+    };
+    let rect = centered(area, 60, if option.is_some() { 9 } else { 7 });
     let block = Block::bordered()
         .border_style(Style::new().fg(Color::LightRed))
         .title(Line::from(Span::styled(
@@ -344,9 +368,15 @@ fn confirm_popup(
     let inner = block.inner(rect);
     f.render_widget(ratatui::widgets::Clear, rect);
     f.render_widget(block, rect);
-    let lines = vec![
-        Line::from(""),
-        Line::from(text(&what)),
+    let mut lines = vec![Line::from(""), Line::from(text(&what))];
+    if let Some(on) = option {
+        lines.push(Line::from(text("The recordings stay.")));
+        let mut tab = key_line("[Tab] ");
+        tab.push_span(if on { bright("[x]") } else { text("[ ]") });
+        tab.push_span(text(" also delete from Activity"));
+        lines.push(tab);
+    }
+    lines.extend([
         match error {
             Some(e) => Line::from(Span::styled(
                 fit(e, inner.width as usize),
@@ -355,7 +385,7 @@ fn confirm_popup(
             None => Line::from(""),
         },
         key_line("Are you sure? [y]es / [n]o"),
-    ];
+    ]);
     f.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -565,11 +595,12 @@ const MAIN_KEYS_SHORT: [&str; 13] = [
     "[Tab] hist",
 ];
 /// Keys while a detection history row is selected.
-const HISTORY_KEYS: [&str; 5] = [
+const HISTORY_KEYS: [&str; 6] = [
     "[↑/↓] select",
     "[l] edit channel",
     "[r] rec",
     "[x/X] exclude",
+    "[d] delete",
     "[Tab/Esc] back",
 ];
 
@@ -1401,7 +1432,7 @@ const ACTIVITY_KEYS: [&str; 10] = [
     "[s] reverse",
     "[l] edit channel",
     "[r] rec",
-    "[x] exclude",
+    "[x/X] exclude",
     "[d] delete",
     "[c] clear",
     "[a/Esc] back",

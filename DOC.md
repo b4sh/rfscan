@@ -270,7 +270,7 @@ The ranges of the session (range mode) or the channels (channel mode) can be swi
 
 ## Channel file: names and modes
 
-The channel file (default `~/.config/rfscan/rfscan-channels.txt`, or `--channels-file`) gives names and modes to known frequencies. It is read at every start; rfscan writes it only when you name or delete a channel (delete: web GUI), mark it `digi` or switch its recording in the web GUI or the TUI. One channel per line, `#` starts a comment:
+The channel file (default `~/.config/rfscan/rfscan-channels.txt`, or `--channels-file`) gives names and modes to known frequencies. It is read at every start; rfscan writes it only when you name or delete a channel, mark it `digi` or switch its recording in the web GUI or the TUI. One channel per line, `#` starts a comment:
 
 ```
 # rfscan: channels
@@ -289,6 +289,8 @@ Line syntax: `FREQUENCY_MHz [am|fm|digi] [rec] [off] [bw=WIDTH] ["name"]`; the m
 - `off` switches the channel off in the scan list of `--scan-channels` without a list (see [Scan list](#scan-list-switching-ranges-and-channels)); it has no effect in range mode. Naming a channel or switching `digi` or `rec` keeps it.
 - In range mode an entry matches the nearest grid channel within half a step, and rfscan listens on that grid channel. An entry farther than 1% of the step from the grid (e.g. `433.450` in `433.420M-433.470M` with a 12.5 kHz step) gives a warning at startup: choose the range start or step so that the grid includes it.
 
+**Deleting a channel.** **Delete** in the channel sheet of the web GUI (tap an entry of the history or the activity log), or `d` on a detection history row or on the activity screen in the TUI, removes the channel from the file after a confirmation: its name, `digi` and `rec` are gone at once, its recordings stay. **Also delete from Activity** (TUI: `Tab` in the popup) deletes its activity log entry too. For a channel without a name, `digi` or `rec` in the file, the same button or key deletes only its activity log entry.
+
 ## Exclusions
 
 Frequencies you do not want to stop on (interference, digital data, constant carriers) go to the exclusion file (default `~/.config/rfscan/rfscan-exclude.txt`, or `--exclude-file`), one per line, with an optional note as a comment:
@@ -301,7 +303,7 @@ Frequencies you do not want to stop on (interference, digital data, constant car
 
 In the web GUI **Exclude** excludes the current frequency: a sheet asks for an optional note and the duration, and **Also ±N adjacent channels** takes the adjacent channels too (`--exclude-wide N` on each side, default 2; not available for an activity log entry outside the scanned ranges and channels). **Undo** undoes the last exclusion; the file is written at once. A timed exclusion, for 10, 30 or 60 minutes, is not written to the file, ends by itself and is gone after a restart. The **Exclusions** tab lists them (a timed one with the minutes left); tapping one edits its note (only that line's comment in the file changes), keeps a timed one for good (written to the file with its note) or deletes it.
 
-In the TUI `x` and `X` exclude the frequency (with the adjacent channels), a popup asks for the note, `Tab` in it chooses a timed exclusion, and `u` undoes the last one. The `e` screen lists the exclusions (the timed ones first), `Enter` edits a note, `d` removes one and `s` keeps a timed one for good. `--exclude F,...` adds temporary exclusions for this run only. An exclusion applies to the frequency in every range and channel list.
+In the TUI `x` and `X` exclude the frequency (with the adjacent channels), a popup asks for the note, `Tab` in it chooses a timed exclusion, and `u` undoes the last one. Both work also on a selected detection history row and on the activity screen (there `X` only for an entry in the scanned ranges and channels). The `e` screen lists the exclusions (the timed ones first), `Enter` edits a note, `d` removes one after a confirmation and `s` keeps a timed one for good. `--exclude F,...` adds temporary exclusions for this run only. An exclusion applies to the frequency in every range and channel list.
 
 ## Activity log
 
@@ -312,7 +314,7 @@ rfscan counts how many seconds of audio it played on each frequency (only while 
 438.800:12.0s hits=2 last=2026-10-13T13:40:03 mode=digi
 ```
 
-`rfscan --report` prints it as a table sorted by time (frequency, mode, name, time, hits, last). The Activity tab of the web GUI and the activity screen (`a`) in the TUI show it too; there you can sort it by any column, name a channel (saved to the channel file, also as `digi`), exclude it, delete one entry, or clear the whole log. `--activity-reset` moves the old log to `.bak` and starts from zero.
+`rfscan --report` prints it as a table sorted by time (frequency, mode, name, time, hits, last). The Activity tab of the web GUI and the activity screen (`a`) in the TUI show it too; there you can sort it by any column, name a channel (saved to the channel file, also as `digi`), exclude it, delete it (a saved channel from the channel file, see [Channel file](#channel-file-names-and-modes), otherwise its log entry), or clear the whole log. `--activity-reset` moves the old log to `.bak` and starts from zero.
 
 ## Airband channel numbers (8.33 kHz)
 
@@ -440,11 +442,11 @@ By default rfscan writes events and the log to the console (without `--tui`; the
 | `+` / `-` | squelch threshold |
 | `m` | mute |
 | `n`, `<` / `>` | noise reduction on/off, strength |
-| `a` | activity screen (`←` / `→` sort column, `s` reverse the order, `l` name a channel, `Tab` in the popup: `digi`, `r` record its audio on/off, `x` exclude, `d` delete the entry, `c` clear) |
-| `e` | exclusions screen (`Enter` edit the note, `d` remove, `s` keep a timed exclusion for good) |
+| `a` | activity screen (`←` / `→` sort column, `s` reverse the order, `l` name a channel, `Tab` in the popup: `digi`, `r` record its audio on/off, `x` / `X` exclude (with adjacent channels), `d` delete the channel or, when it is not saved, its log entry, `c` clear the log) |
+| `e` | exclusions screen (`Enter` edit the note, `d` remove after a confirmation, `s` keep a timed exclusion for good) |
 | `w` | recordings screen, with `--record-dir` (`Enter` a channel's files, `Enter` play / stop a file, `d` delete it, `D` delete all, `Esc` back) |
 | `g` | scan list (ranges or channels): space switches the selected row, `l` names it, `A` / `N` all on / off; channels also `r` record on/off and `/` filter; `g` / `Esc` back |
-| `Tab` | select a detection history row (arrows move, `l` name the channel, `r` record its audio on/off, `x` / `X` exclude it (with adjacent channels), `Tab` / `Esc` back) |
+| `Tab` | select a detection history row (arrows move, `l` name the channel, `r` record its audio on/off, `x` / `X` exclude it (with adjacent channels), `d` delete it as on the activity screen, `Tab` / `Esc` back) |
 
 ## IQ recording
 

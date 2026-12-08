@@ -691,8 +691,13 @@ impl ActivitySort {
 pub(crate) enum ConfirmAction {
     /// `[c] clear`: empty the whole activity log.
     Clear,
-    /// `[d] delete`: remove this frequency from the activity log.
+    /// `[d] delete` on a channel that is not saved: remove this frequency from the activity log.
     Delete(u64),
+    /// `[d] delete` on a saved channel: remove it from the channel file and, with `activity`
+    /// (`[Tab]`), its entry from the activity log.
+    DeleteChannel { freq: u64, activity: bool },
+    /// `[d] delete` on the exclusions screen: remove this exclusion (`timed`: it ends now).
+    DeleteExclusion { freq: u64, timed: bool },
     /// `[d] delete` on the recordings screen: delete this file.
     DeleteRecording(u64),
     /// `[D] delete all` on the recordings screen: all the files, or those of this channel.
@@ -703,6 +708,9 @@ pub(crate) enum ConfirmAction {
 const NAME_TOLERANCE_HZ: u64 = 4_000;
 /// Longest text typed in a popup (channel name or exclusion note).
 const LABEL_MAX: usize = 40;
+
+/// Why `[X]` does nothing on an activity entry outside the scan plan.
+const NO_ADJACENT: &str = "not in the scan plan: no adjacent channels, [x] excludes it alone";
 
 /// What the text popup is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -821,8 +829,8 @@ struct App {
     history_sel: Option<usize>,
     cpu: CpuMeter,
     edit: Option<LabelEdit>,
-    /// A confirmation on the activity screen (`[c] clear`, `[d] delete`), with an error if
-    /// saving failed.
+    /// A confirmation (`[c] clear`, `[d] delete`, `[D] delete all`), with an error if saving
+    /// failed.
     confirm: Option<(ConfirmAction, Option<String>)>,
     /// A message shown for a few seconds instead of the key help (e.g. why `[r]` did nothing).
     notice: Option<(String, Instant)>,
@@ -1065,6 +1073,12 @@ impl App {
                     }
                     None
                 }
+                KeyCode::Char('d') => {
+                    if let Some(h) = self.history_sel.and_then(|s| self.history.get(s)) {
+                        self.open_delete(h.freq);
+                    }
+                    None
+                }
                 _ => {
                     if let Some(sel) = &mut self.history_sel {
                         scroll(sel, self.history.len(), code);
@@ -1076,12 +1090,19 @@ impl App {
                 let rows = self.activity_rows();
                 match code {
                     KeyCode::Char('a') | KeyCode::Esc => self.screen = Screen::Main,
-                    KeyCode::Char('x') => {
+                    KeyCode::Char(c @ ('x' | 'X')) => {
                         if let Some(r) = rows.get(self.activity_sel) {
+                            let wide = c == 'X';
+                            // The adjacent channels need the grid of the plan channel.
+                            let channel = wide.then(|| self.ctx.channel_near(r.freq)).flatten();
+                            if wide && channel.is_none() {
+                                self.notice = Some((NO_ADJACENT.into(), Instant::now()));
+                                return None;
+                            }
                             self.edit = Some(LabelEdit {
                                 kind: EditKind::Exclude {
-                                    channel: None,
-                                    wide: false,
+                                    channel,
+                                    wide,
                                     minutes: None,
                                 },
                                 freq: r.freq,
@@ -1093,7 +1114,7 @@ impl App {
                     KeyCode::Char('c') => self.confirm = Some((ConfirmAction::Clear, None)),
                     KeyCode::Char('d') => {
                         if let Some(r) = rows.get(self.activity_sel) {
-                            self.confirm = Some((ConfirmAction::Delete(r.freq), None));
+                            self.open_delete(r.freq);
                         }
                     }
                     KeyCode::Left => self.sort_activity(self.activity_sort.moved(-1), &rows),
@@ -1128,11 +1149,13 @@ impl App {
                         }
                     }
                     KeyCode::Char('d') => {
-                        let cmd = list
-                            .get(self.exclusions_sel)
-                            .map(|e| Command::RemoveExclusion(e.freq));
-                        self.exclusions_sel = self.exclusions_sel.min(list.len().saturating_sub(2));
-                        return cmd;
+                        if let Some(e) = list.get(self.exclusions_sel) {
+                            let action = ConfirmAction::DeleteExclusion {
+                                freq: e.freq,
+                                timed: e.until.is_some(),
+                            };
+                            self.confirm = Some((action, None));
+                        }
                     }
                     // A timed exclusion becomes permanent.
                     KeyCode::Char('s') => {
@@ -1209,6 +1232,20 @@ impl App {
         }
     }
 
+    /// Opens the delete confirmation for `freq`: a saved channel is deleted from the channel
+    /// file, one that is not saved has only its activity log entry.
+    fn open_delete(&mut self, freq: u64) {
+        let action = if self.ctx.saved_near(freq) {
+            ConfirmAction::DeleteChannel {
+                freq,
+                activity: false,
+            }
+        } else {
+            ConfirmAction::Delete(freq)
+        };
+        self.confirm = Some((action, None));
+    }
+
     /// Opens the label popup for `freq`, prefilled with the current name and `digi` mode.
     fn open_label(&mut self, freq: u64) {
         let digi = self.ctx.digi_near(freq);
@@ -1233,17 +1270,39 @@ impl App {
         }
     }
 
-    /// A key in the confirmation: `y` clears the activity log, deletes the entry and saves the
-    /// file, or deletes a recording or all of them; `n` or Esc cancels. Returns a command for the scanner (a
-    /// deleted recording is logged), if any.
+    /// A key in the confirmation: `y` does the action, `n` or Esc cancels, Tab switches the
+    /// option of a saved channel. Returns a command for the scanner (the mode of a deleted
+    /// `digi` channel, an exclusion to remove, a deleted recording to log), if any.
     fn confirm_key(&mut self, code: KeyCode) -> Option<Command> {
-        let (action, _) = self.confirm.clone()?;
+        let (mut action, _) = self.confirm.clone()?;
         let mut cmd = None;
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 let result = match action {
                     ConfirmAction::Clear => self.ctx.clear_activity(),
                     ConfirmAction::Delete(freq) => self.ctx.delete_activity(freq),
+                    ConfirmAction::DeleteChannel { freq, activity } => {
+                        let was = self.ctx.digi_near(freq);
+                        self.ctx.delete_channel(freq).and_then(|deleted| {
+                            // The scanner changes the channel mode at once.
+                            cmd = was.then_some(Command::SetDigi {
+                                freq: deleted,
+                                digi: false,
+                            });
+                            if !activity {
+                                return Ok(());
+                            }
+                            // The channel is gone: after an error only the log entry is left.
+                            action = ConfirmAction::Delete(freq);
+                            self.ctx.delete_activity(freq)
+                        })
+                    }
+                    ConfirmAction::DeleteExclusion { freq, .. } => {
+                        cmd = Some(Command::RemoveExclusion(freq));
+                        let len = self.exclusion_list().len();
+                        self.exclusions_sel = self.exclusions_sel.min(len.saturating_sub(2));
+                        Ok(())
+                    }
                     ConfirmAction::DeleteRecording(id) => {
                         self.ctx.delete_recording(id).map(|path| {
                             cmd = Some(Command::RecordingDeleted(path));
@@ -1266,6 +1325,10 @@ impl App {
                         if action == ConfirmAction::Clear {
                             self.activity_sel = 0;
                         }
+                        if matches!(action, ConfirmAction::Delete(_)) {
+                            let len = self.activity_rows().len();
+                            self.activity_sel = self.activity_sel.min(len.saturating_sub(1));
+                        }
                         // Back to the channels when the last file of the channel went.
                         if let (
                             ConfirmAction::DeleteRecording(_)
@@ -1281,6 +1344,12 @@ impl App {
                         }
                     }
                     Err(e) => self.confirm = Some((action, Some(e))),
+                }
+            }
+            KeyCode::Tab => {
+                if let Some((ConfirmAction::DeleteChannel { activity, .. }, _)) = &mut self.confirm
+                {
+                    *activity = !*activity;
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.confirm = None,
@@ -1974,7 +2043,8 @@ mod tests {
     }
 
     /// The activity screen sorts by any column (`←`/`→`, `s` reverses) with the selection kept
-    /// on the same frequency, and `[d]` deletes the selected entry after a confirmation.
+    /// on the same frequency, and `[d]` deletes the selected entry of a channel that is not
+    /// saved after a confirmation.
     #[test]
     fn activity_sort_delete() {
         let mut a = app();
@@ -2022,12 +2092,17 @@ mod tests {
         let screen = render(&a, 100, 30);
         println!("{screen}\n");
         assert!(screen.contains("name▼") && screen.contains("[←→] sort"));
-        // Delete: `n` keeps the entry, `y` removes it and saves the file.
+        // Delete: `n` keeps the entry, `y` removes it and saves the file; `[Tab]` has nothing to
+        // switch.
+        a.ctx.channel_db.pop();
+        a.activity_sel = freqs(&a).iter().position(|&f| f == 434_000_000).unwrap();
         a.key(KeyCode::Char('d'));
         assert_eq!(a.confirm, Some((ConfirmAction::Delete(434_000_000), None)));
         let pop = render(&a, 100, 30);
         println!("{pop}\n");
-        assert!(pop.contains("delete 434.000 MHz Repeater"));
+        assert!(pop.contains("delete 434.000 MHz from Activity") && !pop.contains("[Tab]"));
+        a.confirm_key(KeyCode::Tab);
+        assert_eq!(a.confirm, Some((ConfirmAction::Delete(434_000_000), None)));
         a.confirm_key(KeyCode::Char('n'));
         assert_eq!(a.confirm, None);
         assert_eq!(freqs(&a).len(), 3);
@@ -2038,6 +2113,222 @@ mod tests {
         assert_eq!(a.confirm, None);
         assert_eq!(freqs(&a), [433_500_000, 145_500_000]);
         assert!(saved.contains("145.500:") && !saved.contains("434.000"));
+    }
+
+    /// An app with 145.500 (`digi rec`, named) in the channel file and the activity log, 433.500
+    /// only in the log; both files are in `dir`.
+    fn delete_app(dir: &std::path::Path) -> App {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let channels = dir.join("channels.txt");
+        std::fs::write(
+            &channels,
+            "# mine\n145.500 digi rec \"CALLING\"\n433.375 rec\n",
+        )
+        .unwrap();
+        let mut a = app();
+        a.ctx.channels_path = Some(channels);
+        a.ctx.activity_path = dir.join("activity.txt");
+        a.ctx.digi_db = vec![145_500_000];
+        a.ctx.rec_list.lock().unwrap().push(145_500_000);
+        let mut log = a.ctx.activity.lock().unwrap();
+        log.hit(145_500_000, Modulation::Nfm);
+        log.add_seconds(145_500_000, 30.0);
+        log.hit(433_500_000, Modulation::Nfm);
+        log.add_seconds(433_500_000, 10.0);
+        drop(log);
+        a
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("rfscan-ui-{name}-{}", std::process::id()))
+    }
+
+    const CHANNEL_145: ConfirmAction = ConfirmAction::DeleteChannel {
+        freq: 145_500_000,
+        activity: false,
+    };
+    const DIGI_OFF_145: Command = Command::SetDigi {
+        freq: 145_500_000,
+        digi: false,
+    };
+
+    /// `[d]` on a saved channel, from the history and from the activity screen: `n` and Esc
+    /// change nothing, `y` deletes it from the channel file, with `[Tab]` also from the log.
+    #[test]
+    fn delete_saved_channel() {
+        let dir = test_dir("delete");
+        let mut a = delete_app(&dir);
+        let file =
+            |a: &App| std::fs::read_to_string(a.ctx.channels_path.as_ref().unwrap()).unwrap();
+        let before = file(&a);
+        // Without a selected history row nothing happens.
+        a.key(KeyCode::Char('d'));
+        assert_eq!(a.confirm, None);
+        a.key(KeyCode::Tab);
+        a.key(KeyCode::Down);
+        assert!(render(&a, 80, 24).contains("[d] delete"));
+        for cancel in [KeyCode::Char('n'), KeyCode::Esc] {
+            a.key(KeyCode::Char('d'));
+            assert_eq!(a.confirm, Some((CHANNEL_145, None)));
+            assert_eq!(a.confirm_key(cancel), None);
+            assert_eq!(a.confirm, None);
+            assert!(file(&a) == before && a.ctx.saved_near(145_500_000));
+        }
+        a.key(KeyCode::Char('d'));
+        let pop = render(&a, 80, 24);
+        println!("{pop}\n");
+        assert!(pop.contains("delete channel 145.500 MHz AMATEUR CALLING FREQ"));
+        assert!(pop.contains("removed from the channel file.") && pop.contains("recordings stay"));
+        assert!(pop.contains("[ ] also delete from Activity"));
+        assert!(pop.contains("Are you sure? [y]es / [n]o"));
+        assert_eq!(a.confirm_key(KeyCode::Char('y')), Some(DIGI_OFF_145));
+        assert_eq!(a.confirm, None);
+        assert_eq!(file(&a), "# mine\n433.375 rec\n");
+        assert!(!a.ctx.saved_near(145_500_000) && a.ctx.saved_near(433_375_000));
+        assert!(!render(&a, 80, 24).contains("AMATEUR"));
+        assert_eq!(a.activity_rows().len(), 2);
+
+        // The activity screen, with the log entry.
+        let mut a = delete_app(&dir);
+        a.screen = Screen::Activity;
+        a.key(KeyCode::Char('d'));
+        assert_eq!(a.confirm, Some((CHANNEL_145, None)));
+        a.confirm_key(KeyCode::Tab);
+        assert!(render(&a, 80, 24).contains("[x] also delete from Activity"));
+        assert_eq!(a.confirm_key(KeyCode::Char('y')), Some(DIGI_OFF_145));
+        assert_eq!(a.confirm, None);
+        assert_eq!(file(&a), "# mine\n433.375 rec\n");
+        let freqs: Vec<u64> = a.activity_rows().iter().map(|r| r.freq).collect();
+        assert_eq!(freqs, [433_500_000]);
+        let log = std::fs::read_to_string(&a.ctx.activity_path).unwrap();
+        assert!(log.contains("433.500") && !log.contains("145.500"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `[d]` on a history row that is not saved deletes only the activity log entry.
+    #[test]
+    fn delete_unsaved_from_history() {
+        let dir = test_dir("unsaved");
+        let mut a = delete_app(&dir);
+        a.history[0].freq = 433_500_000;
+        a.key(KeyCode::Tab);
+        a.key(KeyCode::Char('d'));
+        assert_eq!(a.confirm, Some((ConfirmAction::Delete(433_500_000), None)));
+        assert_eq!(a.confirm_key(KeyCode::Char('y')), None);
+        let freqs: Vec<u64> = a.activity_rows().iter().map(|r| r.freq).collect();
+        assert_eq!(freqs, [145_500_000]);
+        assert!(a.ctx.saved_near(145_500_000));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A channel file that cannot be written changes nothing; an activity log that cannot be
+    /// saved after the channel was deleted leaves the popup for the log entry.
+    #[test]
+    fn delete_errors() {
+        let dir = test_dir("delete-errors");
+        let mut a = delete_app(&dir);
+        a.screen = Screen::Activity;
+        let channels = a.ctx.channels_path.clone();
+        a.ctx.channels_path = Some(dir.join("missing.txt"));
+        a.key(KeyCode::Char('d'));
+        a.confirm_key(KeyCode::Tab);
+        assert_eq!(a.confirm_key(KeyCode::Char('y')), None);
+        assert!(matches!(
+            a.confirm,
+            Some((ConfirmAction::DeleteChannel { activity: true, .. }, Some(_)))
+        ));
+        assert!(render(&a, 80, 24).contains("cannot read channel file"));
+        assert!(a.ctx.saved_near(145_500_000) && a.activity_rows().len() == 2);
+
+        a.ctx.channels_path = channels;
+        // The path of the log is a directory, so it cannot be replaced.
+        let log = std::mem::replace(&mut a.ctx.activity_path, dir.join("blocked.txt"));
+        std::fs::create_dir_all(dir.join("blocked.txt/x")).unwrap();
+        assert_eq!(a.confirm_key(KeyCode::Char('y')), Some(DIGI_OFF_145));
+        assert!(matches!(
+            a.confirm,
+            Some((ConfirmAction::Delete(145_500_000), Some(_)))
+        ));
+        let pop = render(&a, 80, 24);
+        println!("{pop}\n");
+        assert!(pop.contains("delete 145.500 MHz from Activity") && pop.contains("writing"));
+        assert!(!a.ctx.saved_near(145_500_000));
+        a.ctx.activity_path = log;
+        assert_eq!(a.confirm_key(KeyCode::Char('y')), None);
+        assert_eq!(a.confirm, None);
+        let saved = std::fs::read_to_string(&a.ctx.activity_path).unwrap();
+        assert!(saved.contains("433.500") && !saved.contains("145.500"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `[X]` on the activity screen excludes with the adjacent channels of the plan channel;
+    /// outside the plan it only says why not. `[x]` excludes the frequency alone.
+    #[test]
+    fn activity_exclude_adjacent() {
+        let mut a = app();
+        let mut log = a.ctx.activity.lock().unwrap();
+        log.add_seconds(433_375_000, 30.0);
+        log.add_seconds(438_800_000, 10.0);
+        drop(log);
+        a.screen = Screen::Activity;
+        let screen = render(&a, 80, 24);
+        println!("{screen}\n");
+        assert!(screen.contains("[x/X] exclude") && screen.contains("[q] quit"));
+        let exclude = |freq, channel, wide| {
+            Some(Command::Exclude {
+                freq,
+                channel,
+                wide,
+                note: None,
+                minutes: Some(10),
+            })
+        };
+        a.key(KeyCode::Char('X'));
+        assert!(render(&a, 80, 24).contains("exclude with adjacent channels: 433.375 MHz"));
+        a.edit_key(KeyCode::Tab);
+        assert_eq!(
+            a.edit_key(KeyCode::Enter),
+            exclude(433_375_000, Some(1), true)
+        );
+        a.key(KeyCode::Down);
+        assert_eq!(a.key(KeyCode::Char('X')), None);
+        assert!(a.edit.is_none());
+        assert!(render(&a, 80, 24).contains(NO_ADJACENT));
+        a.key(KeyCode::Char('x'));
+        a.edit_key(KeyCode::Tab);
+        assert_eq!(
+            a.edit_key(KeyCode::Enter),
+            exclude(438_800_000, None, false)
+        );
+    }
+
+    /// `[d]` on the exclusions screen asks first and removes the entry it was opened for, also
+    /// when the list has changed.
+    #[test]
+    fn delete_exclusion() {
+        let mut a = app();
+        a.screen = Screen::Exclusions;
+        assert_eq!(a.key(KeyCode::Char('d')), None);
+        let pop = render(&a, 80, 24);
+        println!("{pop}\n");
+        assert!(pop.contains("delete exclusion 433.625 MHz"));
+        assert!(pop.contains("The timed exclusion ends now."));
+        assert_eq!(a.confirm_key(KeyCode::Char('n')), None);
+        assert_eq!(a.confirm, None);
+        a.key(KeyCode::Down);
+        a.key(KeyCode::Char('d'));
+        assert_eq!(a.confirm_key(KeyCode::Esc), None);
+        assert_eq!(a.confirm, None);
+        a.key(KeyCode::Char('d'));
+        assert!(render(&a, 80, 24).contains("removed from the exclusion file."));
+        // The timed one ends while the popup is open.
+        a.ctx.exclusions.lock().unwrap().remove(0);
+        assert_eq!(
+            a.confirm_key(KeyCode::Char('y')),
+            Some(Command::RemoveExclusion(120_000_000))
+        );
+        assert_eq!((a.confirm.is_none(), a.exclusions_sel), (true, 0));
     }
 
     /// `[Tab]` selects a history row, the selection follows its activity when new ones arrive,
