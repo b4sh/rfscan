@@ -17,21 +17,26 @@
 # (rustup, into ~/.cargo) are installed, the sources are kept in /usr/local/src/rfscan (owned by
 # the user who runs it, synchronized on every run), rfscan is built and installed with
 # packaging/linux/install.sh and the build files are removed; an installed package is removed.
-# At the end it asks whether to install the systemd service. Run it again to update.
+# At the end it asks whether to enable the systemd service rfscan@USER; an older rfscan.service is
+# replaced by it. Run it again to update.
 
 set -eu
 
 REPO=https://github.com/b4sh/rfscan
 API=https://api.github.com/repos/b4sh/rfscan
 SRC=/usr/local/src/rfscan
-UNIT=/etc/systemd/system/rfscan.service
-DROPINS=/etc/systemd/system/rfscan.service.d
+RAW=https://raw.githubusercontent.com/b4sh/rfscan
+# The service unit of an installation from source (install.sh --service) and of the package.
+UNITS=/etc/systemd/system
+SRC_UNIT=$UNITS/rfscan@.service
+PKG_UNIT=/usr/lib/systemd/system/rfscan@.service
+# The service of the versions before rfscan@.service and its template in their package.
+OLD_UNIT=$UNITS/rfscan.service
+OLD_TEMPLATE=/usr/share/rfscan/rfscan.service.in
 # The program installed from source and from the package.
 SRC_BIN=/usr/local/bin/rfscan
 SRC_DOC=/usr/local/share/doc/rfscan
 PKG_BIN=/usr/bin/rfscan
-# The service template in the package (packaging/linux/rfscan.service.in).
-PKG_SERVICE=/usr/share/rfscan/rfscan.service.in
 # The libraries the package needs (its Depends), for the summary only.
 PKG_LIBS="libsoapysdr0.8 libasound2"
 # The oldest C library the packages run with (Debian 12).
@@ -233,9 +238,13 @@ find_package() {
     deb_version="${deb_version%_"$arch".deb}"
 }
 
-# The service unit files (the unit and its drop-ins) that name the given program.
+# The service unit files that name the given program: the drop-ins and the units, without the
+# units that are replaced.
 units_with() {
-    for f in "$UNIT" "$DROPINS"/*.conf; do
+    for f in "$OLD_UNIT" "$OLD_UNIT".d/*.conf "$UNITS"/rfscan@*.service "$UNITS"/rfscan@*.service.d/*.conf; do
+        if [ "$has_unit" -eq 1 ] && { [ "$f" = "$OLD_UNIT" ] || [ "$f" = "$SRC_UNIT" ]; }; then
+            continue
+        fi
         if [ -f "$f" ] && grep -qs "$1\([[:space:]]\|\$\)" "$f"; then
             printf '%s ' "$f"
         fi
@@ -248,20 +257,56 @@ apt_pulls() {
     apt-get -s install --no-install-recommends $1 2>/dev/null | sed -n 's/^Inst \([^ ]*\).*/\1/p' | paste -sd ' ' -
 }
 
-# Installs and starts the service from the template of the package (as install.sh --service).
-install_service() {
+# The users whose rfscan@USER service is enabled.
+enabled_users() {
+    for link in "$UNITS"/*.wants/rfscan@?*.service; do
+        [ -L "$link" ] || continue
+        link="${link##*/rfscan@}"
+        echo "${link%.service}"
+    done | sort -u | paste -sd ' ' -
+}
+
+# The chosen version has the unit rfscan@.service.
+version_has_unit() {
+    [ "$use_main" -eq 1 ] ||
+        curl -fsSL -o /dev/null "$RAW/$tag/packaging/linux/rfscan@.service" 2>/dev/null
+}
+
+# Installs the unit file $1 changed by the sed expression $2 as SRC_UNIT.
+write_unit() {
     tmp_unit="$(mktemp)"
-    sed -e "s|@USER@|$user|g" -e "s|@BIN@|$PKG_BIN|g" "$PKG_SERVICE" >"$tmp_unit"
-    sudo install -Dm644 "$tmp_unit" "$UNIT"
+    sed "$2" "$1" >"$tmp_unit"
+    sudo install -Dm644 "$tmp_unit" "$SRC_UNIT"
     rm -f "$tmp_unit"
     sudo systemctl daemon-reload
-    sudo systemctl enable rfscan.service
-    sudo systemctl restart rfscan.service
+}
+
+# Replaces rfscan.service with rfscan@$old_user: the drop-ins move with it.
+migrate_service() {
+    sudo systemctl disable --now rfscan.service || true
+    sudo rm -f "$OLD_UNIT"
+    if [ -d "$OLD_UNIT.d" ]; then
+        if [ -e "$UNITS/rfscan@$old_user.service.d" ]; then
+            echo "note: $UNITS/rfscan@$old_user.service.d exists, $OLD_UNIT.d is left as it is (not used any more)"
+        else
+            sudo mv "$OLD_UNIT.d" "$UNITS/rfscan@$old_user.service.d"
+        fi
+    fi
+    sudo systemctl daemon-reload
+    echo "replaced the service rfscan with rfscan@$old_user"
+}
+
+# Enables and starts the service of the package for this user (as install.sh --service).
+enable_service() {
+    # A package from before rfscan@.service: the unit is made from its template.
+    [ -e "$PKG_UNIT" ] || write_unit "$OLD_TEMPLATE" "s|@USER@|%i|g; s|@BIN@|$PKG_BIN|g"
+    sudo systemctl enable "rfscan@$user.service"
+    sudo systemctl restart "rfscan@$user.service"
     conf="$HOME/.config/rfscan/rfscan.conf"
     echo
-    echo "installed and started the service $UNIT (user $user)"
-    echo "  log and the web GUI link:  journalctl -u rfscan -f"
-    echo "  stop / start / restart:    sudo systemctl stop|start|restart rfscan"
+    echo "enabled and started the service rfscan@$user"
+    echo "  log and the web GUI link:  journalctl -u rfscan@$user -f"
+    echo "  stop / start / restart:    sudo systemctl stop|start|restart rfscan@$user"
     echo "  settings:                  $conf (restart the service after a change)"
     if ! grep -qs '^[[:space:]]*web-gui[[:space:]]*=' "$conf"; then
         echo "note: the web GUI listens on 127.0.0.1:7373 only (this computer). For a phone in the home"
@@ -269,7 +314,7 @@ install_service() {
         echo
         echo '  web-gui = "0.0.0.0:7373"'
         echo
-        echo "and run: sudo systemctl restart rfscan"
+        echo "and run: sudo systemctl restart rfscan@$user"
     fi
 }
 
@@ -383,15 +428,48 @@ main() {
         target_name="$tag"
     fi
 
+    # The service. services: the enabled ones as they are called after the installation; migrate:
+    # rfscan.service is replaced with rfscan@$old_user (only by a version that has that unit).
+    has_unit=0
+    ! version_has_unit || has_unit=1
     service_state=none
+    services=""
+    migrate=0
+    old_user=""
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         service_state=absent
-        if [ -e "$UNIT" ]; then
-            if systemctl is-enabled --quiet rfscan.service 2>/dev/null; then
-                service_state=enabled
-            else
-                service_state=disabled
+        [ ! -e "$SRC_UNIT" ] || service_state=disabled
+        for u in $(enabled_users); do
+            services="$services rfscan@$u"
+        done
+        if [ -e "$OLD_UNIT" ]; then
+            service_state=disabled
+            old_name=rfscan
+            if [ "$has_unit" -eq 1 ]; then
+                migrate=1
+                old_user="$(sed -n 's/^User=//p' "$OLD_UNIT" | head -n 1)"
+                [ -n "$old_user" ] || old_user="$user"
+                old_name="rfscan@$old_user"
             fi
+            if systemctl is-enabled --quiet rfscan.service 2>/dev/null; then
+                case "$services " in
+                    *" $old_name "*) ;;
+                    *) services="$services $old_name" ;;
+                esac
+            fi
+        fi
+        services="${services# }"
+        [ -z "$services" ] || service_state=enabled
+    fi
+    # The unit file in /etc: removed when the package has its own, written when the service runs
+    # rfscan built from source.
+    drop_unit=0
+    new_unit=0
+    if [ "$service_state" != none ] && [ "$has_unit" -eq 1 ]; then
+        if [ "$pkg" -eq 1 ]; then
+            [ ! -e "$SRC_UNIT" ] || drop_unit=1
+        elif [ "$service_state" != absent ] && ! grep -qs "^ExecStart=$SRC_BIN " "$SRC_UNIT"; then
+            new_unit=1
         fi
     fi
 
@@ -532,10 +610,16 @@ main() {
         fi
         echo "  - remove the build files afterwards (cargo clean)"
     fi
+    [ "$drop_unit" -eq 0 ] || echo "  - remove the service unit $SRC_UNIT (the package has its own)"
+    [ "$new_unit" -eq 0 ] || echo "  - install the service unit $SRC_UNIT (runs $SRC_BIN)"
+    if [ "$migrate" -eq 1 ]; then
+        echo "  - replace the systemd service rfscan ($OLD_UNIT) with rfscan@$old_user:"
+        echo "    the same user, settings and overrides (systemctl edit)"
+    fi
     case "$service_state" in
-        enabled) echo "  - restart the enabled systemd service rfscan with the new version" ;;
-        absent) echo "  - at the end ask whether to install the systemd service" ;;
-        disabled) echo "  - leave the installed but not enabled systemd service rfscan as it is" ;;
+        enabled) echo "  - restart the enabled systemd service with the new version: $services" ;;
+        absent) echo "  - at the end ask whether to enable the systemd service rfscan@$user" ;;
+        disabled) echo "  - not enable the systemd service: it is installed but not enabled now" ;;
         *) ;;
     esac
     echo "sudo asks for your password when needed."
@@ -637,24 +721,48 @@ main() {
     fi
 
     # The service.
+    if [ "$drop_unit" -eq 1 ]; then
+        sudo rm -f "$SRC_UNIT"
+        sudo systemctl daemon-reload
+    fi
+    if [ "$new_unit" -eq 1 ]; then
+        write_unit "$SRC/packaging/linux/rfscan@.service" "s|^ExecStart=$PKG_BIN |ExecStart=$SRC_BIN |"
+    fi
+    [ "$migrate" -eq 0 ] || migrate_service
     case "$service_state" in
         enabled)
-            sudo systemctl restart rfscan.service
-            echo "restarted the service rfscan (log: journalctl -u rfscan -f)"
+            for s in $services; do
+                # Enabled again: the removal of the package disables it, and the unit file may have
+                # moved between /etc and the package.
+                sudo systemctl reenable "$s.service"
+                sudo systemctl restart "$s.service"
+                echo "restarted the service $s (log: journalctl -u $s -f)"
+            done
             ;;
         disabled)
+            name="rfscan@${old_user:-$user}"
+            [ ! -e "$OLD_UNIT" ] || name=rfscan
             echo
-            echo "the systemd service rfscan is installed but not enabled; left as it is."
-            echo "To start it now and at boot: sudo systemctl enable --now rfscan"
+            echo "the systemd service is installed but not enabled; left so."
+            echo "To start it now and at boot: sudo systemctl enable --now $name"
             ;;
         absent)
             echo
-            if ask "Install the systemd service (starts rfscan at boot)? [y/N]"; then
+            if ask "Enable the systemd service rfscan@$user (starts rfscan now and at boot)? [y/N]"; then
                 if [ "$pkg" -eq 1 ]; then
-                    install_service
+                    enable_service
                 else
                     PREFIX=/usr/local "$SRC/packaging/linux/install.sh" --no-build --service
                 fi
+            elif [ "$pkg" -eq 1 ] && [ -e "$PKG_UNIT" ]; then
+                cat <<EOF
+The service was not enabled. To enable it later (rfscan then runs as $user at boot,
+with the settings of ~/.config/rfscan/rfscan.conf):
+
+  sudo systemctl enable --now rfscan@$user
+
+See https://github.com/b4sh/rfscan/blob/main/DOC.md#running-rfscan-as-a-server
+EOF
             elif [ "$pkg" -eq 1 ]; then
                 cat <<EOF
 The service was not installed. To install it later (rfscan then runs as $user at boot,
