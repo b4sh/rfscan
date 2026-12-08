@@ -9,8 +9,9 @@
 #   packaging/linux/install.sh --uninstall   remove the installed files and the service
 #
 # Files: $PREFIX/bin/rfscan and $PREFIX/share/doc/rfscan/ (README.md, DOC.md, LICENSE).
-# --service: /etc/systemd/system/rfscan.service, running rfscan as the installing user with
-# that user's ~/.config/rfscan/rfscan.conf, started at boot; log: journalctl -u rfscan.
+# --service: /etc/systemd/system/rfscan@.service, enabled and started as rfscan@USER for the
+# installing user, with that user's ~/.config/rfscan/rfscan.conf; log: journalctl -u rfscan@USER.
+# An older rfscan.service is replaced: the same user and overrides, enabled only if it was.
 # PREFIX defaults to /usr/local, e.g. PREFIX=/opt/rfscan packaging/linux/install.sh.
 # The user's files in ~/.config/rfscan are never touched.
 #
@@ -26,13 +27,16 @@ DOCDIR="$PREFIX/share/doc/rfscan"
 APT="sudo apt install build-essential pkg-config clang libclang-dev git libsoapysdr-dev soapysdr-module-rtlsdr soapysdr-module-airspy libasound2-dev"
 
 usage() {
-    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 build=1
 uninstall=0
 service=0
-UNIT=/etc/systemd/system/rfscan.service
+UNIT=/etc/systemd/system/rfscan@.service
+UNIT_SRC="$ROOT/packaging/linux/rfscan@.service"
+# The service of the versions before rfscan@.service.
+OLD_UNIT=/etc/systemd/system/rfscan.service
 for arg in "$@"; do
     case "$arg" in
         --no-build) build=0 ;;
@@ -65,10 +69,19 @@ asroot() {
 
 if [ "$uninstall" -eq 1 ]; then
     if [ -e "$UNIT" ]; then
-        asroot systemctl disable --now rfscan.service || true
+        asroot systemctl stop 'rfscan@*.service' || true
+        for link in /etc/systemd/system/*.wants/rfscan@?*.service; do
+            [ ! -L "$link" ] || asroot systemctl disable "${link##*/}" || true
+        done
         asroot rm -f "$UNIT"
         asroot systemctl daemon-reload
         echo "removed the service $UNIT"
+    fi
+    if [ -e "$OLD_UNIT" ]; then
+        asroot systemctl disable --now rfscan.service || true
+        asroot rm -f "$OLD_UNIT"
+        asroot systemctl daemon-reload
+        echo "removed the service $OLD_UNIT"
     fi
     run rm -f "$BIN"
     run rm -rf "$DOCDIR"
@@ -91,8 +104,8 @@ if [ "$service" -eq 1 ]; then
     else
         svc_user="$(id -un)"
     fi
-    if [ ! -f "$ROOT/packaging/linux/rfscan.service.in" ]; then
-        echo "$ROOT/packaging/linux/rfscan.service.in not found" >&2
+    if [ ! -f "$UNIT_SRC" ]; then
+        echo "$UNIT_SRC not found" >&2
         exit 1
     fi
 fi
@@ -150,19 +163,42 @@ fi
 
 if [ "$service" -eq 1 ]; then
     tmp="$(mktemp)"
-    sed -e "s|@USER@|$svc_user|g" -e "s|@BIN@|$BIN|g" "$ROOT/packaging/linux/rfscan.service.in" >"$tmp"
+    sed "s|^ExecStart=/usr/bin/rfscan |ExecStart=$BIN |" "$UNIT_SRC" >"$tmp"
     asroot install -Dm644 "$tmp" "$UNIT"
     rm -f "$tmp"
+    enable=1
+    if [ -e "$OLD_UNIT" ]; then
+        old_user="$(sed -n 's/^User=//p' "$OLD_UNIT" | head -n 1)"
+        [ -z "$old_user" ] || svc_user="$old_user"
+        systemctl is-enabled --quiet rfscan.service 2>/dev/null || enable=0
+        asroot systemctl disable --now rfscan.service || true
+        asroot rm -f "$OLD_UNIT"
+        dropins="/etc/systemd/system/rfscan@$svc_user.service.d"
+        if [ -d "$OLD_UNIT.d" ]; then
+            if [ -e "$dropins" ]; then
+                echo "note: $dropins exists, $OLD_UNIT.d is left as it is (not used any more)"
+            else
+                asroot mv "$OLD_UNIT.d" "$dropins"
+            fi
+        fi
+        echo "replaced the older service $OLD_UNIT with rfscan@$svc_user"
+    fi
     asroot systemctl daemon-reload
-    asroot systemctl enable rfscan.service
-    asroot systemctl restart rfscan.service
+    if [ "$enable" -eq 1 ]; then
+        asroot systemctl enable "rfscan@$svc_user.service"
+        asroot systemctl restart "rfscan@$svc_user.service"
+        state="installed and started the service rfscan@$svc_user ($UNIT)"
+    else
+        state="installed the service rfscan@$svc_user ($UNIT), not enabled as the older one;
+  start it now and at boot:  sudo systemctl enable --now rfscan@$svc_user"
+    fi
     home="$(getent passwd "$svc_user" | cut -d: -f6)"
     conf="$home/.config/rfscan/rfscan.conf"
     cat <<EOF
 
-installed and started the service $UNIT (user $svc_user)
-  log and the web GUI link:  journalctl -u rfscan -f
-  stop / start / restart:    sudo systemctl stop|start|restart rfscan
+$state
+  log and the web GUI link:  journalctl -u rfscan@$svc_user -f
+  stop / start / restart:    sudo systemctl stop|start|restart rfscan@$svc_user
   settings:                  $conf (restart the service after a change)
 EOF
     if ! grep -qs '^[[:space:]]*web-gui[[:space:]]*=' "$conf"; then
@@ -172,7 +208,7 @@ network add to $conf:
 
   web-gui = "0.0.0.0:7373"
 
-and run: sudo systemctl restart rfscan
+and run: sudo systemctl restart rfscan@$svc_user
 EOF
     fi
 fi
@@ -183,7 +219,7 @@ DVB=dvb_usb_rtl28xxu
 loaded=0
 blocked=0
 grep -qs "^$DVB " /proc/modules && loaded=1
-grep -qsE "^[[:space:]]*(blacklist[[:space:]]+$DVB|install[[:space:]]+$DVB[[:space:]]+/bin/(false|true))" \
+grep -qsE "^[[:space:]]*(blacklist[[:space:]]+$DVB|install[[:space:]]+${DVB}[[:space:]]+/bin/(false|true))" \
     /etc/modprobe.d/*.conf /usr/lib/modprobe.d/*.conf /lib/modprobe.d/*.conf && blocked=1
 if [ "$blocked" -eq 0 ] && { [ "$loaded" -eq 1 ] || PATH="$PATH:/sbin:/usr/sbin" modinfo "$DVB" >/dev/null 2>&1; }; then
     cat <<EOF

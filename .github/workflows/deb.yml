@@ -29,8 +29,10 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential \
-            pkg-config clang libclang-dev libsoapysdr-dev libasound2-dev
+            pkg-config clang libclang-dev libsoapysdr-dev libasound2-dev shellcheck
       - uses: actions/checkout@v7
+      - name: Shell scripts
+        run: shellcheck -S warning packaging/linux/*.sh packaging/linux/deb/*
       - name: Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -79,7 +81,11 @@ jobs:
         run: |
           sha256sum -c rfscan_*.deb.sha256
           apt-get update
-          apt-get install -y --no-install-recommends ./rfscan_*.deb
+          # systemd for systemctl and systemd-analyze (it does not run in the container).
+          apt-get install -y --no-install-recommends systemd
+          SUDO_USER=tester apt-get install -y --no-install-recommends ./rfscan_*.deb > install.log 2>&1 ||
+            { cat install.log; exit 1; }
+          cat install.log
       - name: Run
         env:
           EVENT: ${{ github.event_name }}
@@ -102,7 +108,25 @@ jobs:
           fi
           rfscan --list-devices
           test -f /usr/share/doc/rfscan/copyright
-          test -f /usr/share/rfscan/rfscan.service.in
+      - name: Service
+        run: |
+          set -e
+          unit=/usr/lib/systemd/system/rfscan@.service
+          enabled() { find /etc/systemd/system -name 'rfscan@*.service' | grep .; }
+          grep -F 'sudo systemctl enable --now rfscan@tester' install.log
+          test -f "$unit"
+          test ! -e /usr/share/rfscan
+          if enabled; then echo "the package enabled a service" >&2; exit 1; fi
+          # verify also reports other units of the system: only the messages about rfscan count.
+          systemd-analyze verify rfscan@root.service > verify.log 2>&1 || true
+          cat verify.log
+          if grep -i rfscan verify.log; then exit 1; fi
+          # An enabled instance is disabled when the package is removed.
+          systemctl enable rfscan@root.service
+          enabled
+          apt-get remove -y rfscan
+          test ! -e "$unit"
+          if enabled; then echo "the removed package left a service enabled" >&2; exit 1; fi
 
   publish:
     needs: check

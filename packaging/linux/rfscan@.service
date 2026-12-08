@@ -1,0 +1,31 @@
+# rfscan as a service, run as the user named after the @: rfscan@USER.service. Installed by the
+# Debian package and by packaging/linux/install.sh --service, which fills in its own program path.
+# It is not enabled by the package; to start it now and at boot:
+#   sudo systemctl enable --now rfscan@USER
+# All settings come from that user's ~/.config/rfscan/rfscan.conf (e.g. web-gui = "0.0.0.0:7373",
+# local-audio = "off").
+# Log: journalctl -u rfscan@USER -f (errors, warnings and the web GUI link only;
+# another level: sudo systemctl edit rfscan@USER). Full log: log = "FILE" in rfscan.conf.
+
+[Unit]
+Description=rfscan radio scanner (user %i)
+Documentation=https://github.com/b4sh/rfscan
+Wants=network-online.target
+After=network-online.target sound.target
+
+[Service]
+Type=simple
+User=%i
+ExecStart=/usr/bin/rfscan --console-level warn
+# A receiver not plugged in yet is tried again.
+Restart=on-failure
+RestartSec=10
+# Ctrl+C and SIGTERM end rfscan cleanly (the activity log is saved).
+TimeoutStopSec=15
+# Hardening that keeps the home directory writable (configuration, recordings, --log).
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

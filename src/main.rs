@@ -1893,16 +1893,16 @@ mod tests {
         assert_eq!(receiver_hint(&e), None);
     }
 
-    /// The systemd unit installed by `install.sh --service`: rfscan without options as the
-    /// installing user, at boot, restarted on failure.
+    /// The systemd unit of the package and of `install.sh --service`: rfscan as the user named
+    /// after the `@`, restarted on failure; the package enables and starts nothing.
     #[test]
     fn service_unit_template() {
-        let unit = include_str!("../packaging/linux/rfscan.service.in");
+        let unit = include_str!("../packaging/linux/rfscan@.service");
         let lines: Vec<&str> = unit.lines().map(str::trim).collect();
         for want in [
             "[Service]",
-            "User=@USER@",
-            "ExecStart=@BIN@ --console-level warn",
+            "User=%i",
+            "ExecStart=/usr/bin/rfscan --console-level warn",
             "Restart=on-failure",
             "NoNewPrivileges=yes",
             "ProtectSystem=full",
@@ -1914,18 +1914,34 @@ mod tests {
         assert!(!unit.contains('\r'), "LF line endings");
         let script = include_str!("../packaging/linux/install.sh");
         assert!(!script.contains('\r'), "LF line endings");
-        assert!(script.contains("s|@USER@|$svc_user|g") && script.contains("s|@BIN@|$BIN|g"));
+        assert!(script.contains("s|^ExecStart=/usr/bin/rfscan |ExecStart=$BIN |"));
+        for script in [
+            include_str!("../packaging/linux/deb/postinst"),
+            include_str!("../packaging/linux/deb/prerm"),
+            include_str!("../packaging/linux/deb/postrm"),
+        ] {
+            assert!(!script.contains('\r'), "LF line endings");
+            // Commands only: the note of postinst prints `sudo systemctl enable`.
+            for line in script.lines().map(str::trim) {
+                assert!(
+                    !line.starts_with("systemctl enable") && !line.starts_with("systemctl start"),
+                    "{line}"
+                );
+            }
+        }
         // The shell syntax, where a POSIX shell is available.
-        if let Ok(out) = std::process::Command::new("sh")
-            .args(["-n", "packaging/linux/install.sh"])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .output()
-        {
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        for file in ["install.sh", "deb/postinst", "deb/prerm", "deb/postrm"] {
+            if let Ok(out) = std::process::Command::new("sh")
+                .args(["-n", &format!("packaging/linux/{file}")])
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+            {
+                assert!(
+                    out.status.success(),
+                    "{file}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
         }
     }
 

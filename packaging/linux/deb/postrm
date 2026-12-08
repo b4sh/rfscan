@@ -1,0 +1,7 @@
+#!/bin/sh
+# After removing the package: systemd forgets the removed unit.
+set -e
+
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi

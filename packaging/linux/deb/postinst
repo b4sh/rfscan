@@ -1,0 +1,46 @@
+#!/bin/sh
+# After installing or upgrading the package: running rfscan@USER services get the new version and
+# a note says how to enable the service. Nothing is enabled or started here.
+set -e
+
+note() {
+    user="${SUDO_USER:-}"
+    if [ -z "$user" ] || [ "$user" = root ]; then
+        user=USER
+    fi
+    cat <<END
+
+The service rfscan@.service is installed but not enabled. It runs rfscan as the user named
+after the @, with the settings of that user's ~/.config/rfscan/rfscan.conf.
+  start it now and at boot:  sudo systemctl enable --now rfscan@$user
+  run it as another user:    sudo systemctl disable --now rfscan@OLD
+                             sudo systemctl enable --now rfscan@NEW
+  log and the web GUI link:  journalctl -u rfscan@$user -f
+See https://github.com/b4sh/rfscan/blob/main/DOC.md#running-rfscan-as-a-server
+END
+    if [ -e /etc/systemd/system/rfscan.service ]; then
+        cat <<END
+The older service rfscan.service is still installed. Remove it before enabling the new one:
+  sudo systemctl disable --now rfscan && sudo rm /etc/systemd/system/rfscan.service
+(the one-line install replaces it by itself and keeps its settings).
+END
+    fi
+    echo
+}
+
+if [ "$1" = configure ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        # Only on an upgrade ($2: the previous version), only the running ones.
+        [ -z "$2" ] || systemctl try-restart 'rfscan@*.service' || true
+    fi
+    enabled=""
+    for link in /etc/systemd/system/*.wants/rfscan@?*.service; do
+        [ ! -L "$link" ] || enabled="$enabled ${link##*/}"
+    done
+    if [ -n "$2" ] && [ -n "$enabled" ]; then
+        echo "rfscan: enabled services:$enabled" || true
+    else
+        note || true
+    fi
+fi

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Before removing the package (not before an upgrade): stops and disables the rfscan@USER services.
+set -e
+
+if [ "$1" = remove ]; then
+    if [ -d /run/systemd/system ]; then
+        systemctl stop 'rfscan@*.service' || true
+    fi
+    for link in /etc/systemd/system/*.wants/rfscan@?*.service; do
+        [ ! -L "$link" ] || systemctl disable "${link##*/}" || true
+    done
+fi
