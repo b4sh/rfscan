@@ -699,8 +699,22 @@ pub fn run(
     // Mode and demodulator width per channel, changed live by `Command::SetDigi`.
     let mut modes: Vec<(Modulation, f64)> =
         plan.channels.iter().map(|c| (c.mode, c.demod_bw)).collect();
+    // An error of the receiver ends the loop like a normal exit (the activity is stopped and the
+    // activity log saved below) and is returned after that.
+    let mut failure: Option<anyhow::Error> = None;
+    macro_rules! or_end {
+        ($e:expr, $scan:lifetime) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => {
+                    failure = Some(e.into());
+                    break $scan;
+                }
+            }
+        };
+    }
 
-    loop {
+    'scan: loop {
         // Commands from the UI: never blocking.
         while let Some(u) = &ui {
             let cmd = match u.commands.try_recv() {
@@ -1002,7 +1016,7 @@ pub fn run(
             // Paused while scanning, or nothing switched on: keep reading the stream (the samples
             // are discarded), do not retune or measure.
             State::Scanning if paused || !any_on => {
-                read_iq(src, &mut buf, full_scale, &mut iq, &mut counters)?;
+                or_end!(read_iq(src, &mut buf, full_scale, &mut iq, &mut counters), 'scan);
                 State::Scanning
             }
             State::Scanning => {
@@ -1013,9 +1027,9 @@ pub fn run(
                 }
                 let (_, _, w) = windows[pos];
                 let w_hz = window_hz[pos];
-                src.tune(w.center as f64)?;
-                consume(src, &mut buf, cfg.settle_samples, &mut counters)?;
-                read_iq(src, &mut buf, full_scale, &mut iq, &mut counters)?;
+                or_end!(src.tune(w.center as f64), 'scan);
+                or_end!(consume(src, &mut buf, cfg.settle_samples, &mut counters), 'scan);
+                or_end!(read_iq(src, &mut buf, full_scale, &mut iq, &mut counters), 'scan);
                 let r = detector.measure(pos, &iq);
                 steps += 1;
                 covered_hz += w_hz;
@@ -1065,14 +1079,14 @@ pub fn run(
                             let lo = (freq as f64 - confirm_offset(offset, cfg.usable_hz)).round()
                                 as u64;
                             if src.set_frequency(lo as f64).is_ok() {
-                                consume(src, &mut buf, cfg.settle_samples, &mut counters)?;
+                                or_end!(consume(src, &mut buf, cfg.settle_samples, &mut counters), 'scan);
                                 let off = freq as f64 - lo as f64;
                                 let mut result = Confirm::No {
                                     lo,
                                     max_snr: f32::NEG_INFINITY,
                                 };
                                 for _ in 0..cfg.confirm_blocks {
-                                    read_iq(src, &mut buf, full_scale, &mut iq, &mut counters)?;
+                                    or_end!(read_iq(src, &mut buf, full_scale, &mut iq, &mut counters), 'scan);
                                     let (p, fl) = detector.measure_channel(&iq, off, ch.bw);
                                     if cfg.above_entry(p, p - fl) {
                                         result = Confirm::Yes {
@@ -1090,8 +1104,8 @@ pub fn run(
                             } else {
                                 // Confirmation LO outside the device range: a hit without
                                 // confirmation, at the window LO.
-                                src.tune(w.center as f64)?;
-                                consume(src, &mut buf, cfg.settle_samples, &mut counters)?;
+                                or_end!(src.tune(w.center as f64), 'scan);
+                                or_end!(consume(src, &mut buf, cfg.settle_samples, &mut counters), 'scan);
                                 Confirm::Yes {
                                     lo: w.center,
                                     power_db,
@@ -1200,7 +1214,7 @@ pub fn run(
             }
 
             State::Locked(mut lock) => {
-                read_iq(src, &mut buf, full_scale, &mut iq, &mut counters)?;
+                or_end!(read_iq(src, &mut buf, full_scale, &mut iq, &mut counters), 'scan);
                 let block_start = audio.as_deref().map_or(0, AudioLink::position);
                 if let Some(a) = audio.as_deref_mut() {
                     a.push(&iq);
@@ -1290,7 +1304,7 @@ pub fn run(
             }
 
             State::Hang(mut lock, since) => {
-                read_iq(src, &mut buf, full_scale, &mut iq, &mut counters)?;
+                or_end!(read_iq(src, &mut buf, full_scale, &mut iq, &mut counters), 'scan);
                 let (power_db, floor_db) = detector.measure_channel(&iq, lock.offset_hz, lock.bw);
                 let snr = power_db - floor_db;
                 let now = Instant::now();
@@ -1477,7 +1491,7 @@ pub fn run(
         }
     }
     save_activity(activity, activity_path);
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 /// Result of confirming a hit at a different LO.
@@ -1657,6 +1671,8 @@ mod scan_list_tests {
         tx: Vec<(f64, f32)>,
         /// The carriers are on only while this is true.
         gate: Arc<AtomicBool>,
+        /// While this is true the receiver gives no samples (every read times out).
+        dead: Arc<AtomicBool>,
         tunes: Arc<Mutex<Vec<u64>>>,
     }
 
@@ -1669,6 +1685,7 @@ mod scan_list_tests {
                 seed: 1,
                 tx,
                 gate: Arc::new(AtomicBool::new(true)),
+                dead: Arc::new(AtomicBool::new(false)),
                 tunes: tunes.clone(),
             };
             (m, tunes)
@@ -1728,6 +1745,9 @@ mod scan_list_tests {
             let IqBuffer::Cf32(b) = buf else {
                 return Ok(ReadOutcome::Timeout);
             };
+            if self.dead.load(Ordering::Relaxed) {
+                return Ok(ReadOutcome::Timeout);
+            }
             let n = max.min(b.len());
             let on = self.gate.load(Ordering::Relaxed);
             for s in b.iter_mut().take(n) {
@@ -1802,18 +1822,22 @@ mod scan_list_tests {
         tag: &str,
         drive: impl FnOnce(&Run, &crate::scan_list::SharedScanList),
     ) {
-        run_scanner_with(
+        let (result, _) = run_scanner_with(
             plan,
             list,
             mock,
             tag,
             Duration::from_millis(50),
             None,
+            None,
             drive,
         );
+        assert!(result.is_ok(), "{result:?}");
     }
 
-    /// `run_scanner` with the pause and the link to a DSP thread.
+    /// `run_scanner` with the pause and the link to a DSP thread. Returns the scanner result and
+    /// the activity log file it left (if any).
+    #[allow(clippy::too_many_arguments)]
     fn run_scanner_with(
         plan: &ScanPlan,
         list: ScanList,
@@ -1821,8 +1845,9 @@ mod scan_list_tests {
         tag: &str,
         pause: Duration,
         audio: Option<&mut AudioLink>,
+        recorder: Option<&crate::recorder::Link>,
         drive: impl FnOnce(&Run, &crate::scan_list::SharedScanList),
-    ) {
+    ) -> (anyhow::Result<()>, Option<String>) {
         let list = Arc::new(Mutex::new(list));
         let dir = std::env::temp_dir().join(format!("rfscan-scan-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1864,7 +1889,7 @@ mod scan_list_tests {
             commands: cmd_tx,
             stop: stop.clone(),
         };
-        std::thread::scope(|s| {
+        let result = std::thread::scope(|s| {
             let scanner = s.spawn(|| {
                 let mut mock = mock;
                 let mut log = Log::console();
@@ -1885,7 +1910,7 @@ mod scan_list_tests {
                             events: ev_tx,
                             commands: cmd_rx,
                         }),
-                        recorder: None,
+                        recorder,
                         scan_list: &list,
                     },
                     &mut log,
@@ -1893,9 +1918,11 @@ mod scan_list_tests {
             });
             drive(&link, &list);
             link.stop.store(true, Ordering::Relaxed);
-            assert!(scanner.join().unwrap().is_ok());
+            scanner.join().unwrap()
         });
+        let saved = std::fs::read_to_string(&activity_path).ok();
         let _ = std::fs::remove_dir_all(&dir);
+        (result, saved)
     }
 
     /// Waits for an event matching `want` (at most 3 s).
@@ -2222,13 +2249,14 @@ mod scan_list_tests {
                 && l.hang.is_some() == hang
                 && rssi.is_none_or(|r| l.rssi_db == r))
         };
-        run_scanner_with(
+        let (result, _) = run_scanner_with(
             &plan,
             list,
             mock,
             "levels",
             Duration::from_secs(2),
             Some(&mut link),
+            None,
             |run, _| {
                 // The power shown is the level of the DSP thread, not the spectrum (-26 dBFS).
                 wait_for(run, |e| lock(e, false, Some(-20.0)));
@@ -2245,6 +2273,7 @@ mod scan_list_tests {
                 wait_for(run, |e| lock(e, true, None));
             },
         );
+        assert!(result.is_ok(), "{result:?}");
         done.store(true, Ordering::Relaxed);
         fake.join().unwrap();
         let seen = seen.lock().unwrap();
@@ -2254,6 +2283,93 @@ mod scan_list_tests {
         // Measured by the scanner: the tail starts at a block it pushed.
         assert_eq!(seen.stops[1].0, 2);
         assert_eq!(seen.stops[1].1 % 1024, 0);
+    }
+
+    /// An error of the receiver during an activity (no samples) ends the scanner like a normal
+    /// exit: the activity and its recording are stopped, the last report received and the
+    /// activity log saved, and
+    /// the error is returned.
+    #[test]
+    fn receiver_error_saves_the_activity_log() {
+        let (ranges, plan) = session();
+        let list = ScanList::ranges(&ranges, &plan, None);
+        let (mock, _) = Mock::new(vec![(144_300_000.0, 0.05)]);
+        let gate = mock.gate.clone();
+        let dead = mock.dead.clone();
+        let (ctrl_tx, ctrl_rx) = crossbeam_channel::unbounded();
+        let (report_tx, report_rx) = crossbeam_channel::bounded(64);
+        let (level_tx, level_rx) = crossbeam_channel::unbounded();
+        let (iq_tx, iq_rx) = rtrb::RingBuffer::new(1 << 22);
+        let mut link = AudioLink::new(
+            ctrl_tx,
+            iq_tx,
+            report_rx,
+            level_rx,
+            Arc::new(AtomicU64::new(0)),
+        );
+        let mute = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(FakeDsp::default()));
+        let fake = fake_dsp(
+            ctrl_rx,
+            iq_rx,
+            level_tx,
+            gate,
+            mute,
+            done.clone(),
+            seen.clone(),
+            1024,
+        );
+        let (rec, rec_sent) = crate::recorder::Link::for_test();
+        let (result, saved) = run_scanner_with(
+            &plan,
+            list,
+            mock,
+            "error",
+            Duration::from_secs(2),
+            Some(&mut link),
+            Some(&rec),
+            |run, _| {
+                wait_for(
+                    run,
+                    |e| matches!(e, UiEvent::Lock(l) if l.freq == 144_300_000),
+                );
+                // The audio of the activity so far, as the DSP thread reports it.
+                report_tx
+                    .send(Report {
+                        freq: 144_300_000,
+                        audio_seconds: 1.5,
+                        agc_gain_db: 0.0,
+                        limiter_hits: 0,
+                        frozen_seconds: 0.0,
+                        audio_dropped: 0,
+                        digi_dropped: 0,
+                    })
+                    .unwrap();
+                dead.store(true, Ordering::Relaxed);
+                // The scanner ends on its own; `stop` is set only after this returns.
+                std::thread::sleep(Duration::from_millis(500));
+            },
+        );
+        done.store(true, Ordering::Relaxed);
+        fake.join().unwrap();
+        let err = result.expect_err("the receiver error is returned");
+        assert!(
+            matches!(
+                err.downcast_ref::<SdrError>(),
+                Some(SdrError::NoSamples { .. })
+            ),
+            "{err:#}"
+        );
+        // The activity was stopped in the DSP thread and its recording ended.
+        assert_eq!(seen.lock().unwrap().stops.len(), 1);
+        assert_eq!(rec_sent(), vec![true, false]);
+        let saved = saved.expect("the activity log is saved");
+        let line = saved
+            .lines()
+            .find(|l| l.starts_with("144.300:"))
+            .unwrap_or_else(|| panic!("{saved}"));
+        assert!(line.starts_with("144.300:1.5s hits=1 "), "{line}");
     }
 
     /// Levels of an ended activity (late in the channel) are dropped.

@@ -522,6 +522,22 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The last airband channel is written as its channel number and read back unchanged.
+    #[test]
+    fn last_airband_channel_round_trip() {
+        let dir = std::env::temp_dir().join(format!("rfscan-excl-137-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let _ = std::fs::remove_file(&path);
+        let (mut ex, _) = Exclusions::load(&path).unwrap();
+        ex.add(&path, &[137_000_000], None, &[]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "137.005");
+        let (again, w) = Exclusions::load(&path).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(again.entries, vec![137_000_000]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn missing_file_is_empty() {
         let (ex, w) = Exclusions::load(Path::new("does/not/exist/rfscan-exclude.txt")).unwrap();

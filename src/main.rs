@@ -1296,28 +1296,24 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
             _ => (None, Some(ev_rx)),
         };
         if let (Some(addr), Some(web_rx)) = (cli.web_gui.0, web_rx) {
-            // A fixed token for the network: --web-token, else the one kept in the
-            // configuration directory (created at the first start).
-            let mut token = cli.web_token.clone();
-            if token.is_none() && !addr.ip().is_loopback() {
-                match paths::config_dir() {
-                    Some(dir) => {
-                        let (t, created) = web::stored_token(&dir).map_err(anyhow::Error::msg)?;
-                        if created {
-                            lognote!(
-                                log,
-                                "web GUI: a new token saved in {} (delete the file for a new one, or set one with --web-token)",
-                                dir.join(web::TOKEN_FILE).display()
-                            );
-                        }
-                        token = Some(t);
-                    }
-                    None => logwarn!(
-                        log,
-                        "WARNING: web GUI: no configuration directory, the token is random for this run (set a fixed one with --web-token)"
-                    ),
-                }
+            // A fixed token on every address, loopback too: --web-token, else the one kept in
+            // the configuration directory (created at the first start).
+            let dir = paths::config_dir();
+            let (token, source) = web::choose_token(cli.web_token.clone(), dir.as_deref())
+                .map_err(anyhow::Error::msg)?;
+            match (source, &dir) {
+                (web::TokenSource::File { created: true }, Some(dir)) => lognote!(
+                    log,
+                    "web GUI: a new token saved in {} (delete the file for a new one, or set one with --web-token)",
+                    dir.join(web::TOKEN_FILE).display()
+                ),
+                (web::TokenSource::Random, _) => logwarn!(
+                    log,
+                    "WARNING: web GUI: no configuration directory, the token is random for this run (set a fixed one with --web-token)"
+                ),
+                _ => {}
             }
+            let token = Some(token);
             let server = web::start(
                 web::WebConfig {
                     addr,

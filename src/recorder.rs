@@ -107,6 +107,22 @@ impl Link {
     }
 }
 
+#[cfg(test)]
+impl Link {
+    /// A link without a recorder thread. The function returns the messages sent so far:
+    /// `true` for a begin, `false` for an end.
+    pub fn for_test() -> (Link, impl Fn() -> Vec<bool>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let (_, events) = crossbeam_channel::unbounded();
+        let sent = move || {
+            rx.try_iter()
+                .map(|m| matches!(m, Msg::Begin { .. }))
+                .collect()
+        };
+        (Link { tx, events }, sent)
+    }
+}
+
 pub struct Config {
     /// `--record-dir`: it must exist.
     pub dir: PathBuf,

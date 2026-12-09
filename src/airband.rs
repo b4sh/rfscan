@@ -72,7 +72,9 @@ pub fn from_text(text: &str, hz: u64) -> Result<(u64, bool), String> {
     let decimals = text.split_once('.').map_or(0, |(_, d)| {
         d.chars().take_while(char::is_ascii_digit).count()
     });
-    if decimals > 3 || !is_airband(hz) {
+    // The 8.33 kHz channel number of the last airband frequency lies 5 kHz above it.
+    let last_channel = hz == HIGH + 5_000;
+    if decimals > 3 || !(is_airband(hz) || last_channel) {
         return Ok((hz, false));
     }
     let f0 = hz / BLOCK * BLOCK;
@@ -158,5 +160,17 @@ mod tests {
                 assert_eq!(from_text(&name, v), Ok((f, false)), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn last_airband_channel_is_read_back() {
+        // 137.000 MHz is the last airband frequency: its 8.33 kHz channel number lies above it.
+        assert_eq!(
+            channel_number(137_000_000, false).as_deref(),
+            Some("137.005")
+        );
+        assert_eq!(from_text("137.005", 137_005_000), Ok((137_000_000, false)));
+        assert_eq!(from_text("137.000", 137_000_000), Ok((137_000_000, true)));
+        assert_eq!(file_text(137_000_000, false), "137.005");
     }
 }

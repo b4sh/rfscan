@@ -352,9 +352,9 @@ pub struct Cli {
     #[arg(long, default_value = "7373", value_parser = parse_web_gui, value_name = "[HOST:]PORT|off", help_heading = H_OTHER)]
     pub web_gui: WebGui,
 
-    /// Web GUI access token (the link is http://HOST:PORT/?t=TOKEN). Required on a non-loopback
-    /// address: without this option a random token is generated once and kept in the file
-    /// web-token in the configuration directory. Ignored with --web-gui off
+    /// Web GUI access token (the link is http://HOST:PORT/?t=TOKEN). Required on every address,
+    /// this computer too: without this option a random token is generated once and kept in the
+    /// file web-token in the configuration directory. Ignored with --web-gui off
     #[arg(long, hide_short_help = true, value_name = "TOKEN", help_heading = H_OTHER)]
     pub web_token: Option<String>,
 

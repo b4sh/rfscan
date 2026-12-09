@@ -499,6 +499,22 @@ mod tests {
     }
 
     /// Deleting removes the line and its duplicates; comments and other lines stay.
+    /// The last airband channel is written as its channel number and read back unchanged.
+    #[test]
+    fn last_airband_channel_round_trip() {
+        let dir = std::env::temp_dir().join(format!("rfscan-cdb-137-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let _ = std::fs::remove_file(&path);
+        set_entry(&path, 137_000_000, 4_000.0, Some("LAST"), false, false).unwrap();
+        let (entries, w) = load(&path).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].freq, 137_000_000);
+        assert_eq!(entries[0].name.as_deref(), Some("LAST"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn delete_entry_removes_only_its_lines() {
         let dir = std::env::temp_dir().join(format!("rfscan-cdb-del-{}", std::process::id()));

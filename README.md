@@ -75,7 +75,7 @@ Tested on Windows 11 and on a Raspberry Pi 4 (4 GB, Debian 13 64-bit). On the Ra
    rfscan --scan-range 144M-146M --scan-range 430M-440M:12.5k
    rfscan --scan-channels 145.5M,118.1M:am       # single channels
    ```
-   The web page is at `http://127.0.0.1:7373/` (the link is printed at startup). Tap **Audio** to hear the scanner in the browser.
+   The web page link, with its access token, is printed at startup (`http://127.0.0.1:7373/?t=TOKEN`). Tap **Audio** to hear the scanner in the browser.
 7. **Make it a server** for your PC and phone. Add to `rfscan.conf`:
    ```
    web-gui = "0.0.0.0:7373"     # the web page for the home network

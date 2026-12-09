@@ -6,7 +6,7 @@
 //! over a WebSocket; commands from the browsers go back to the scanner like the TUI keys. The
 //! mixed scanner audio (after the 300-3000 Hz band-pass filter) is resampled to 8 kHz and sent
 //! continuously as μ-law (G.711), also silence. Plain HTTP only: rfscan is meant for a home
-//! network or a VPN, a token protects a non-loopback address.
+//! network or a VPN, a token protects every address (loopback too).
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -81,7 +81,7 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct WebConfig {
     pub addr: SocketAddr,
-    /// `--web-token`; generated when missing on a non-loopback address.
+    /// `--web-token` or the stored token; a random one for this run when missing.
     pub token: Option<String>,
     /// `--local-audio`: without a local output the mute button is hidden.
     pub local_audio: bool,
@@ -162,11 +162,9 @@ pub fn start(
     let bound = listener
         .local_addr()
         .map_err(|e| format!("--web-gui {}: {e}", cfg.addr))?;
-    let token_generated = cfg.token.is_none() && !bound.ip().is_loopback();
-    let token = cfg
-        .token
-        .clone()
-        .or_else(|| token_generated.then(random_token));
+    // Every address needs the token, loopback too: another page in the same browser must not
+    // control the scanner (a WebSocket is not limited by the same-origin policy).
+    let token = Some(cfg.token.clone().unwrap_or_else(random_token));
     let url = page_url(bound, token.as_deref());
     let (tx, _) = broadcast::channel(BROADCAST_QUEUE);
     let hello = hello_json(&ctx, &cfg).to_string();
@@ -272,7 +270,7 @@ async fn index(State((hub, _)): State<AppState>, Query(q): Query<TokenQuery>) ->
     if !hub.authorized(&q) {
         return (
             StatusCode::FORBIDDEN,
-            "rfscan: missing or wrong token; open the link printed by rfscan at startup",
+            "rfscan: missing or wrong token; open the link printed by rfscan at startup (the token is kept in the file web-token in the rfscan configuration directory, or set with --web-token)",
         )
             .into_response();
     }
@@ -1528,8 +1526,34 @@ pub(crate) fn mulaw(x: f32) -> u8 {
     !(sign | (exponent << 4) as u8 | mantissa as u8)
 }
 
-/// The file in the configuration directory that keeps the token for a non-loopback address.
+/// The file in the configuration directory that keeps the token of the web GUI.
 pub const TOKEN_FILE: &str = "web-token";
+
+/// Where the token of the web GUI comes from.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TokenSource {
+    /// `--web-token` (not saved).
+    Given,
+    /// The file in the configuration directory, `created` at this start.
+    File { created: bool },
+    /// No configuration directory: random, for this run only.
+    Random,
+}
+
+/// The token of the web GUI: `given` (`--web-token`), else the one kept in `dir` (created at
+/// the first start), else a random one for this run.
+pub fn choose_token(
+    given: Option<String>,
+    dir: Option<&std::path::Path>,
+) -> Result<(String, TokenSource), String> {
+    if let Some(t) = given {
+        return Ok((t, TokenSource::Given));
+    }
+    match dir {
+        Some(dir) => stored_token(dir).map(|(t, created)| (t, TokenSource::File { created })),
+        None => Ok((random_token(), TokenSource::Random)),
+    }
+}
 
 /// The token kept in `dir/web-token`, and whether it was created now. A missing or empty file
 /// gets a new random token (the directory is created when needed); on Unix the file is
@@ -1604,6 +1628,138 @@ fn local_ip() -> Option<std::net::IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The web GUI server of rfscan (`start`) on a free loopback port, without `--web-token`.
+    struct TestServer {
+        port: u16,
+        /// The token in the printed link.
+        token: String,
+        events: Option<Sender<UiEvent>>,
+        server: Option<WebServer>,
+    }
+
+    impl TestServer {
+        fn start() -> Self {
+            let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
+            let (cmd_tx, _) = crossbeam_channel::unbounded();
+            let server = super::start(
+                WebConfig {
+                    addr: "127.0.0.1:0".parse().unwrap(),
+                    token: None,
+                    local_audio: false,
+                    audio_rate: 48_000.0,
+                    exclude_wide: 1,
+                },
+                crate::ui::test_context(),
+                ev_rx,
+                cmd_tx,
+                None,
+            )
+            .unwrap();
+            // http://127.0.0.1:PORT/?t=TOKEN
+            let rest = server.url.strip_prefix("http://127.0.0.1:").unwrap();
+            let (port, query) = rest.split_once('/').unwrap();
+            let token = query.strip_prefix("?t=").unwrap_or("").to_string();
+            TestServer {
+                port: port.parse().unwrap(),
+                token,
+                events: Some(ev_tx),
+                server: Some(server),
+            }
+        }
+
+        /// The status code of a GET of `path` with extra header lines.
+        fn status(&self, path: &str, extra: &[&str]) -> u16 {
+            use std::io::{BufRead, Write};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n", self.port);
+            for h in extra {
+                req.push_str(h);
+                req.push_str("\r\n");
+            }
+            req.push_str("\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut line = String::new();
+            std::io::BufReader::new(s).read_line(&mut line).unwrap();
+            line.split(' ').nth(1).unwrap().parse().unwrap()
+        }
+
+        /// The status code of a WebSocket handshake on `/ws` with `query` and extra headers.
+        fn ws(&self, query: &str, extra: &[&str]) -> u16 {
+            let mut headers = vec![
+                "Connection: Upgrade",
+                "Upgrade: websocket",
+                "Sec-WebSocket-Version: 13",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+            ];
+            headers.extend_from_slice(extra);
+            self.status(&format!("/ws{query}"), &headers)
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            // Closing the event channel ends the server.
+            self.events.take();
+            if let Some(server) = self.server.take() {
+                server.join();
+            }
+        }
+    }
+
+    /// Every address of the server needs the token, also on loopback: a page of another site
+    /// (a WebSocket from it, or DNS rebinding) does not know it.
+    #[test]
+    fn loopback_needs_the_token() {
+        let server = TestServer::start();
+        assert_eq!(server.token.len(), 32, "the printed link has the token");
+        let t = format!("?t={}", server.token);
+        for q in ["", "?t=bad", "?t="] {
+            for path in ["/", "/manifest.json", "/stream.wav", "/recording/1"] {
+                assert_eq!(server.status(&format!("{path}{q}"), &[]), 403, "{path}{q}");
+            }
+            assert_eq!(server.ws(q, &[]), 403, "/ws{q}");
+            assert_eq!(
+                server.ws(q, &["Origin: http://evil.example"]),
+                403,
+                "/ws{q}"
+            );
+        }
+        assert_eq!(server.status(&format!("/{t}"), &[]), 200);
+        assert_eq!(server.status(&format!("/manifest.json{t}"), &[]), 200);
+        assert_eq!(server.status(&format!("/stream.wav{t}"), &[]), 200);
+        // No recordings directory: not found, but not refused.
+        assert_eq!(server.status(&format!("/recording/1{t}"), &[]), 404);
+        assert_eq!(server.ws(&t, &[]), 101);
+        // The icons need no token (browsers fetch them without it).
+        assert_eq!(server.status("/icons/icon-192.png", &[]), 200);
+        // Behind a reverse proxy the page has the public name as its origin.
+        assert_eq!(server.ws(&t, &["Origin: https://rfscan.example.org"]), 101);
+    }
+
+    /// The token: `--web-token` wins and is not saved; otherwise the file in the configuration
+    /// directory, created once; without a configuration directory a random one.
+    #[test]
+    fn token_choice() {
+        let dir = std::env::temp_dir()
+            .join(format!("rfscan-choose-{}", std::process::id()))
+            .join("conf");
+        let given = choose_token(Some("mine".into()), Some(&dir)).unwrap();
+        assert_eq!(given, ("mine".to_string(), TokenSource::Given));
+        assert!(!dir.join(TOKEN_FILE).exists());
+        let (t1, src) = choose_token(None, Some(&dir)).unwrap();
+        assert_eq!(src, TokenSource::File { created: true });
+        let (t2, src) = choose_token(None, Some(&dir)).unwrap();
+        assert_eq!(
+            (t2.as_str(), src),
+            (t1.as_str(), TokenSource::File { created: false })
+        );
+        let (t3, src) = choose_token(None, None).unwrap();
+        assert_eq!(src, TokenSource::Random);
+        assert!(t3.len() == 32 && t3 != t1);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
 
     /// A deleted channel loses its name, `digi` and `rec` at once; others stay saved.
     #[test]
