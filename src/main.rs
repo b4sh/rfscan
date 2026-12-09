@@ -140,9 +140,22 @@ const DEFAULT_RANGE: (u64, u64) = (144_000_000, 146_000_000);
 /// decision).
 fn default_channel_bw(mode: plan::Modulation) -> f64 {
     match mode {
-        plan::Modulation::Nfm | plan::Modulation::Digi => 12_500.0,
+        plan::Modulation::Nfm | plan::Modulation::Digi => plan::DIGI_BW_HZ,
         plan::Modulation::Am => AM_DEFAULT_BW_HZ,
     }
+}
+
+/// Width of a listed channel in `mode`: its own `bw=`, then the channel file `bw=`, then `--bw`,
+/// then the mode default.
+fn list_channel_bw(
+    own: Option<u64>,
+    file: Option<u64>,
+    cli: Option<u64>,
+    mode: plan::Modulation,
+) -> f64 {
+    own.or(file)
+        .or(cli)
+        .map_or(default_channel_bw(mode), |b| b as f64)
 }
 
 /// Channel file, always loaded. Without a configuration directory and without
@@ -244,6 +257,8 @@ fn apply_channel_db(
         if let (false, Some(b)) = (ch.bw_explicit, e.bw) {
             ch.demod_bw = b as f64;
         }
+        // Switched to digi live, the channel gets the same width as with a digi entry.
+        ch.digi_bw = ch.demod_bw;
     }
     warnings
 }
@@ -299,13 +314,11 @@ fn scan_channels(
                     });
             let e = channel_db::nearest(&entries, c.freq, guess / 2.0);
             let mode = c.mode.or(e.and_then(|e| e.mode)).unwrap_or(default_mode);
+            let file_bw = e.and_then(|e| e.bw);
             specs.push(plan::ChannelSpec {
                 freq: c.freq,
-                bw: c
-                    .bw
-                    .or(e.and_then(|e| e.bw))
-                    .or(cli.bw)
-                    .map_or(default_channel_bw(mode), |b| b as f64),
+                bw: list_channel_bw(c.bw, file_bw, cli.bw, mode),
+                digi_bw: list_channel_bw(c.bw, file_bw, cli.bw, plan::Modulation::Digi),
                 mode,
                 name: e.and_then(|e| e.name.clone()),
                 raster25: c.raster25 || e.is_some_and(|e| e.raster25),
@@ -316,10 +329,8 @@ fn scan_channels(
             let mode = e.mode.unwrap_or(default_mode);
             specs.push(plan::ChannelSpec {
                 freq: e.freq,
-                bw: e
-                    .bw
-                    .or(cli.bw)
-                    .map_or(default_channel_bw(mode), |b| b as f64),
+                bw: list_channel_bw(None, e.bw, cli.bw, mode),
+                digi_bw: list_channel_bw(None, e.bw, cli.bw, plan::Modulation::Digi),
                 mode,
                 raster25: e.raster25,
                 name: e.name.clone(),
@@ -1105,13 +1116,7 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
     let mut widths: Vec<(f64, f64)> = plan
         .channels
         .iter()
-        .flat_map(|c| {
-            [
-                (c.demod_bw, c.bw),
-                (c.base.1, c.bw),
-                (plan::DIGI_BW_HZ, c.bw),
-            ]
-        })
+        .flat_map(|c| [(c.demod_bw, c.bw), (c.base.1, c.bw), (c.digi_bw, c.bw)])
         .collect();
     widths.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     widths.dedup();
@@ -1993,6 +1998,115 @@ mod tests {
                 out.status.success(),
                 "{}",
                 String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    /// A channel switched to digi live gets the width (and, switched off, the mode and width)
+    /// it gets at startup with (without) a digi entry in the channel file, in a range.
+    #[test]
+    fn live_digi_width_in_a_range_matches_startup() {
+        // (step, range bw=, --bw, file bw=, expected digi width)
+        let cases = [
+            (12_500, None, None, None, 12_500.0),
+            (6_250, None, None, None, 6_250.0),
+            (25_000, None, None, None, 25_000.0),
+            (25_000, Some(12_500), None, Some(10_000), 12_500.0),
+            (12_500, None, None, Some(10_000), 10_000.0),
+            (25_000, None, Some(12_500), None, 12_500.0),
+            (25_000, None, Some(12_500), Some(10_000), 10_000.0),
+        ];
+        let freq = 438_800_000;
+        for (step, own, cli_bw, file_bw, want) in cases {
+            let what = format!("step {step} bw= {own:?} --bw {cli_bw:?} file {file_bw:?}");
+            let spec = RangeSpec {
+                start: 438_000_000,
+                stop: 439_000_000,
+                step: Step::from_hz(step),
+                bw: range_bw(own, cli_bw, step as f64),
+                bw_explicit: own.is_some(),
+                mode: Modulation::Nfm,
+            };
+            let channel = |mode| {
+                let mut p = plan::ranges_plan(&[spec], 4_800_000, 1).unwrap();
+                apply_channel_db(&mut p, &[entry(freq, mode, file_bw)]);
+                p.channels.into_iter().find(|c| c.freq == freq).unwrap()
+            };
+            let startup = channel(Some(Modulation::Digi));
+            let plain = channel(None);
+            let current = (plain.mode, plain.demod_bw);
+            let live = scanner::switched_mode(&plain, current, true);
+            assert_eq!(live, (startup.mode, startup.demod_bw), "{what}");
+            assert_eq!(live, (Modulation::Digi, want), "{what}");
+            // Switched off: as at startup without the digi entry.
+            assert_eq!(
+                scanner::switched_mode(&plain, live, false),
+                current,
+                "{what}"
+            );
+            // A digi channel from the file switched off gets the range mode, the same width.
+            assert_eq!(
+                scanner::switched_mode(&startup, live, false),
+                (Modulation::Nfm, want),
+                "{what}"
+            );
+        }
+        // Without any channel file entry the range width as well.
+        let spec = RangeSpec {
+            start: 438_000_000,
+            stop: 439_000_000,
+            step: Step::from_hz(6_250),
+            bw: 6_250.0,
+            bw_explicit: false,
+            mode: Modulation::Am,
+        };
+        let p = plan::ranges_plan(&[spec], 4_800_000, 1).unwrap();
+        let ch = &p.channels[0];
+        assert_eq!(
+            scanner::switched_mode(ch, (ch.mode, ch.demod_bw), true),
+            (Modulation::Digi, 6_250.0)
+        );
+    }
+
+    /// In a channel list a channel switched to digi live gets the digi default (12.5 kHz), also
+    /// an AM channel, unless a width is given: the same as a digi channel at startup.
+    #[test]
+    fn live_digi_width_in_a_channel_list_matches_startup() {
+        // (mode, own bw=, file bw=, --bw, expected width in the mode, expected digi width)
+        let cases = [
+            (Modulation::Nfm, None, None, None, 12_500.0, 12_500.0),
+            (Modulation::Am, None, None, None, AM_DEFAULT_BW_HZ, 12_500.0),
+            (Modulation::Am, Some(10_000), None, None, 10_000.0, 10_000.0),
+            (Modulation::Am, None, Some(6_250), None, 6_250.0, 6_250.0),
+            (Modulation::Am, None, None, Some(25_000), 25_000.0, 25_000.0),
+        ];
+        for (mode, own, file, cli_bw, want_bw, want_digi) in cases {
+            let what = format!("{mode:?} bw= {own:?} file {file:?} --bw {cli_bw:?}");
+            let spec = |mode| plan::ChannelSpec {
+                freq: 145_500_000,
+                bw: list_channel_bw(own, file, cli_bw, mode),
+                digi_bw: list_channel_bw(own, file, cli_bw, Modulation::Digi),
+                mode,
+                name: None,
+                raster25: false,
+            };
+            let ch = |mode| {
+                plan::channels_plan(&[spec(mode)], 4_800_000, 1)
+                    .unwrap()
+                    .channels
+                    .remove(0)
+            };
+            let plain = ch(mode);
+            let startup = ch(Modulation::Digi);
+            let current = (plain.mode, plain.demod_bw);
+            assert_eq!(current, (mode, want_bw), "{what}");
+            let live = scanner::switched_mode(&plain, current, true);
+            assert_eq!(live, (startup.mode, startup.demod_bw), "{what}");
+            assert_eq!(live, (Modulation::Digi, want_digi), "{what}");
+            assert_eq!(
+                scanner::switched_mode(&plain, live, false),
+                current,
+                "{what}"
             );
         }
     }

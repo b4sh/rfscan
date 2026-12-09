@@ -786,6 +786,7 @@ mod tests {
         let ch = |f| crate::plan::ChannelSpec {
             freq: f,
             bw: 12_500.0,
+            digi_bw: 12_500.0,
             mode: Modulation::Nfm,
             name: None,
             raster25: false,

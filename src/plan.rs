@@ -301,6 +301,8 @@ pub struct RangeSpec {
 pub struct ChannelSpec {
     pub freq: u64,
     pub bw: f64,
+    /// Demodulator width of the channel in `digi` mode (by the same precedence as `bw`).
+    pub digi_bw: f64,
     pub mode: Modulation,
     pub name: Option<String>,
     /// Airband 25 kHz channel (shown with its 25 kHz channel number).
@@ -325,8 +327,12 @@ pub struct ChannelInfo {
     pub raster25: bool,
     pub mode: Modulation,
     /// Mode and demodulator width without the channel file (the range, or the listed channel
-    /// with `digi` replaced by NFM): restored when `digi` is switched off from the TUI.
+    /// with `digi` replaced by NFM): its mode is restored when `digi` is switched off live.
     pub base: (Modulation, f64),
+    /// Demodulator width when the channel is switched to `digi` live: the width it gets at
+    /// startup with a `digi` entry in the channel file (in a range `demod_bw`, in a channel list
+    /// the `digi` default unless a width is given).
+    pub digi_bw: f64,
     /// Grid spacing assigned to the channel: the range step or the `bw` of a listed channel. An
     /// exclusion covers the channel within half of this value, and the scan speed is computed
     /// from the sum of these spacings.
@@ -334,8 +340,7 @@ pub struct ChannelInfo {
     pub name: Option<String>,
 }
 
-/// Default `digi` channel width; also used when a channel is switched to `digi` from
-/// the TUI.
+/// Default `digi` channel width in a channel list.
 pub const DIGI_BW_HZ: f64 = 12_500.0;
 
 /// Scan plan: windows in one or two alternating passes.
@@ -401,6 +406,7 @@ pub fn ranges_plan(
                 raster25: false,
                 mode: r.mode,
                 base: (r.mode, r.bw),
+                digi_bw: r.bw,
                 spacing: r.step.hz(),
                 name: None,
             });
@@ -534,6 +540,7 @@ pub fn channels_plan(
                 },
                 c.bw,
             ),
+            digi_bw: c.digi_bw,
             spacing: c.bw,
             name: c.name,
         })
@@ -563,6 +570,7 @@ mod scan_plan_tests {
         ChannelSpec {
             freq,
             bw,
+            digi_bw: DIGI_BW_HZ,
             mode: Modulation::Nfm,
             name: None,
             raster25: false,

@@ -617,6 +617,22 @@ fn spectrum(
     s
 }
 
+/// Mode and demodulator width of the channel `ch` (now `current`) after `digi` is switched on or
+/// off live: the same as at startup with or without a `digi` entry in the channel file.
+pub fn switched_mode(
+    ch: &crate::plan::ChannelInfo,
+    current: (Modulation, f64),
+    digi: bool,
+) -> (Modulation, f64) {
+    if digi {
+        (Modulation::Digi, ch.digi_bw)
+    } else if current.0 == Modulation::Digi {
+        (ch.base.0, ch.demod_bw)
+    } else {
+        current
+    }
+}
+
 pub fn run(
     src: &mut impl SdrSource,
     plan: &ScanPlan,
@@ -850,19 +866,7 @@ pub fn run(
                         .filter(|(_, c)| (c.freq.abs_diff(freq) as f64) <= c.spacing / 2.0)
                         .min_by_key(|(_, c)| c.freq.abs_diff(freq));
                     if let Some((i, ch)) = near {
-                        modes[i] = if on {
-                            // The digi default width, unless set on the command line.
-                            let bw = if ch.bw_explicit {
-                                ch.demod_bw
-                            } else {
-                                crate::plan::DIGI_BW_HZ
-                            };
-                            (Modulation::Digi, bw)
-                        } else if modes[i].0 == Modulation::Digi {
-                            ch.base
-                        } else {
-                            modes[i]
-                        };
+                        modes[i] = switched_mode(ch, modes[i], on);
                         // Without a digi output a digi channel is skipped.
                         exclusions.masked[i] = on && digi.is_none();
                         exclusions.rebuild(plan);
@@ -2054,6 +2058,7 @@ mod scan_list_tests {
         let ch = |f| crate::plan::ChannelSpec {
             freq: f,
             bw: 12_500.0,
+            digi_bw: 12_500.0,
             mode: Modulation::Nfm,
             name: None,
             raster25: false,
