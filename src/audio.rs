@@ -187,6 +187,7 @@ fn run<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut mixer: Mixer,
+    warnings: &crate::log::Warnings,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -195,7 +196,10 @@ where
         .build_output_stream::<T, _, _>(
             config,
             move |data: &mut [T], _| mixer.fill(data),
-            |e| eprintln!("WARNING: audio stream error: {e}"),
+            {
+                let warnings = warnings.clone();
+                move |e| warnings.warn(format!("WARNING: audio stream error: {e}"))
+            },
             None,
         )
         .map_err(|e| format!("cannot open the audio stream: {e}"))
@@ -358,7 +362,13 @@ impl AudioOut {
     /// default output). `local`: false plays nothing and drives the mixer by the clock
     /// (`--local-audio off`); `web`: also returns the mono mix for the web GUI; `rec`: also
     /// returns the mono mix for the recordings.
-    pub fn open(wanted: Option<&str>, local: bool, web: bool, rec: bool) -> Result<Opened, String> {
+    pub fn open(
+        wanted: Option<&str>,
+        local: bool,
+        web: bool,
+        rec: bool,
+        warnings: &crate::log::Warnings,
+    ) -> Result<Opened, String> {
         let output = if local {
             let host = cpal::default_host();
             let (device, name) = find_device(&host, wanted)?;
@@ -427,10 +437,10 @@ impl AudioOut {
             Some((device, _, supported)) => {
                 let config = supported.config();
                 let stream = match supported.sample_format() {
-                    cpal::SampleFormat::F32 => run::<f32>(&device, config, mixer),
-                    cpal::SampleFormat::I16 => run::<i16>(&device, config, mixer),
-                    cpal::SampleFormat::U16 => run::<u16>(&device, config, mixer),
-                    cpal::SampleFormat::I32 => run::<i32>(&device, config, mixer),
+                    cpal::SampleFormat::F32 => run::<f32>(&device, config, mixer, warnings),
+                    cpal::SampleFormat::I16 => run::<i16>(&device, config, mixer, warnings),
+                    cpal::SampleFormat::U16 => run::<u16>(&device, config, mixer, warnings),
+                    cpal::SampleFormat::I32 => run::<i32>(&device, config, mixer, warnings),
                     f => Err(format!("unsupported audio sample format {f:?}")),
                 }?;
                 stream

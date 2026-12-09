@@ -89,6 +89,8 @@ pub struct WebConfig {
     pub audio_rate: f64,
     /// `--exclude-wide`: adjacent channels excluded on each side by the wide exclusion.
     pub exclude_wide: u64,
+    /// The server's own errors while it runs go to the log through this.
+    pub warnings: crate::log::Warnings,
 }
 
 /// The running server: the link to print and the thread to wait for.
@@ -132,6 +134,11 @@ struct Snapshot {
 /// State shared by the pump and the browser connections.
 struct Hub {
     ctx: Mutex<UiContext>,
+    /// A copy of the context for the file operations of the commands (the channel file, the
+    /// activity log, the recordings). Its shared parts are those of `ctx`; its own lists (names,
+    /// `digi` entries) are not used. A file operation holds only this lock, never `ctx`, so the
+    /// event pump and the other browsers do not wait for the disk; one file operation at a time.
+    disk: Mutex<UiContext>,
     commands: Sender<Command>,
     token: Option<String>,
     snap: Mutex<Snapshot>,
@@ -169,6 +176,7 @@ pub fn start(
     let (tx, _) = broadcast::channel(BROADCAST_QUEUE);
     let hello = hello_json(&ctx, &cfg).to_string();
     let hub = Arc::new(Hub {
+        disk: Mutex::new(ctx.clone()),
         ctx: Mutex::new(ctx),
         commands,
         token,
@@ -183,6 +191,7 @@ pub fn start(
         tx,
     });
     let audio_rate = cfg.audio_rate;
+    let warnings = cfg.warnings.clone();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -191,7 +200,7 @@ pub fn start(
     let thread = std::thread::Builder::new()
         .name("rfscan-web".into())
         .spawn(move || {
-            rt.block_on(serve(hub, listener, events, audio, audio_rate));
+            rt.block_on(serve(hub, listener, events, audio, audio_rate, warnings));
         })
         .map_err(|e| format!("cannot start the web GUI thread: {e}"))?;
     Ok(WebServer {
@@ -206,12 +215,13 @@ async fn serve(
     events: Receiver<UiEvent>,
     audio: Option<rtrb::Consumer<f32>>,
     audio_rate: f64,
+    warnings: crate::log::Warnings,
 ) {
     let (stop_tx, stop_rx) = watch::channel(false);
     let listener = match tokio::net::TcpListener::from_std(listener) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("WARNING: web GUI: {e}");
+            warnings.warn(format!("WARNING: web GUI: {e}"));
             return;
         }
     };
@@ -235,7 +245,7 @@ async fn serve(
         .with_graceful_shutdown(shutdown)
         .await
     {
-        eprintln!("WARNING: web GUI: {e}");
+        warnings.warn(format!("WARNING: web GUI: {e}"));
     }
 }
 
@@ -341,15 +351,16 @@ async fn recording(
     if !hub.authorized(&q) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let path = hub.ctx.lock().ok().and_then(|ctx| {
-        let lib = ctx.recordings.as_ref()?.lock().ok()?;
-        lib.file(id).map(|f| f.path.clone())
-    });
-    let Some(path) = path else {
-        return StatusCode::NOT_FOUND.into_response();
+    // The recordings may be locked by a file operation (Delete all): not on the server thread.
+    let read = move || {
+        let path = hub.disk.lock().ok().and_then(|disk| {
+            let lib = disk.recordings.as_ref()?.lock().ok()?;
+            lib.file(id).map(|f| f.path.clone())
+        });
+        path.map(std::fs::read)
     };
-    match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
-        Ok(Ok(data)) => (
+    match tokio::task::spawn_blocking(read).await {
+        Ok(Some(Ok(data))) => (
             [
                 (header::CONTENT_TYPE, "audio/wav"),
                 (header::CACHE_CONTROL, "no-store"),
@@ -453,7 +464,11 @@ async fn client(mut socket: WebSocket, hub: Arc<Hub>, mut stop: watch::Receiver<
                     match serde_json::from_str::<ClientMsg>(t.as_str()) {
                         Ok(ClientMsg::Audio { on }) => audio = on,
                         Ok(cmd) => {
-                            if let Some(reply) = handle(&hub, cmd)
+                            // Outside the server thread (files, locks); the next command of this
+                            // browser waits for the reply, so the order stays.
+                            let h = hub.clone();
+                            let reply = tokio::task::spawn_blocking(move || handle(&h, cmd)).await;
+                            if let Ok(Some(reply)) = reply
                                 && socket.send(Message::Text(reply.to_string().into())).await.is_err()
                             {
                                 return;
@@ -584,12 +599,17 @@ fn clean_text(s: &str) -> String {
         .to_string()
 }
 
-/// Handles a command; returns a reply for this browser only, if any.
+/// Handles a command (outside the server thread); returns a reply for this browser only, if
+/// any.
 fn handle(hub: &Hub, cmd: ClientMsg) -> Option<Value> {
+    let cmd = match file_command(hub, cmd) {
+        Ok(reply) => return reply,
+        Err(cmd) => cmd,
+    };
     let send = |c: Command| {
         let _ = hub.commands.send(c);
     };
-    let Ok(mut ctx) = hub.ctx.lock() else {
+    let Ok(ctx) = hub.ctx.lock() else {
         return Some(error_json("the web GUI state is not available"));
     };
     match cmd {
@@ -642,68 +662,6 @@ fn handle(hub: &Hub, cmd: ClientMsg) -> Option<Value> {
                 minutes,
             });
         }
-        ClientMsg::Label { freq, name, digi } => {
-            let name = clean_text(&name);
-            if name.is_empty() && !digi {
-                return Some(error_json(
-                    "the name is empty (with the digital mode it may be)",
-                ));
-            }
-            let was = ctx.digi_near(freq);
-            match ctx.set_label(freq, (!name.is_empty()).then_some(name.as_str()), digi) {
-                Ok(written) => {
-                    if digi != was {
-                        send(Command::SetDigi {
-                            freq: written,
-                            digi,
-                        });
-                    }
-                    let activity = activity_json(&ctx);
-                    hub.send(scan_list_json(&ctx));
-                    drop(ctx);
-                    // The names in the history and the lock view change at once.
-                    resend_history(hub);
-                    return Some(activity);
-                }
-                Err(e) => return Some(error_json(&e)),
-            }
-        }
-        ClientMsg::DeleteChannel { freq, activity } => {
-            let was = ctx.digi_near(freq);
-            let deleted = match ctx.delete_channel(freq) {
-                Ok(f) => f,
-                Err(e) => return Some(error_json(&e)),
-            };
-            if was {
-                send(Command::SetDigi {
-                    freq: deleted,
-                    digi: false,
-                });
-            }
-            let log = if activity {
-                ctx.delete_activity(freq)
-            } else {
-                Ok(())
-            };
-            let reply = match log {
-                Ok(()) => activity_json(&ctx),
-                Err(e) => error_json(&e),
-            };
-            hub.send(scan_list_json(&ctx));
-            drop(ctx);
-            resend_history(hub);
-            return Some(reply);
-        }
-        ClientMsg::Rec { freq, on } => {
-            if let Err(e) = ctx.set_rec(freq, on) {
-                return Some(error_json(&e));
-            }
-            let activity = activity_json(&ctx);
-            hub.send(scan_list_json(&ctx));
-            drop(ctx);
-            resend_history(hub);
-            return Some(activity);
-        }
         ClientMsg::Scan { items, on } => send(Command::SetScan { items, on }),
         ClientMsg::RangeName { item, name } => {
             let name = clean_text(&name);
@@ -712,18 +670,6 @@ fn handle(hub: &Hub, cmd: ClientMsg) -> Option<Value> {
                 name: (!name.is_empty()).then_some(name),
             });
         }
-        ClientMsg::ClearActivity => {
-            if let Err(e) = ctx.clear_activity() {
-                return Some(error_json(&e));
-            }
-            return Some(activity_json(&ctx));
-        }
-        ClientMsg::DeleteActivity { freq } => {
-            if let Err(e) = ctx.delete_activity(freq) {
-                return Some(error_json(&e));
-            }
-            return Some(activity_json(&ctx));
-        }
         ClientMsg::RemoveExclusion { freq } => send(Command::RemoveExclusion(freq)),
         ClientMsg::KeepExclusion { freq } => send(Command::KeepExclusion(freq)),
         ClientMsg::ExclusionNote { freq, note } => {
@@ -731,41 +677,168 @@ fn handle(hub: &Hub, cmd: ClientMsg) -> Option<Value> {
             send(Command::SetExclusionNote { freq, note });
         }
         ClientMsg::Activity => return Some(activity_json(&ctx)),
+        // Handled by `file_command`.
+        ClientMsg::Label { .. }
+        | ClientMsg::DeleteChannel { .. }
+        | ClientMsg::Rec { .. }
+        | ClientMsg::ClearActivity
+        | ClientMsg::DeleteActivity { .. }
+        | ClientMsg::Recordings { .. }
+        | ClientMsg::RecFiles { .. }
+        | ClientMsg::RecDeleteAll { .. }
+        | ClientMsg::RecDelete { .. } => {}
+    }
+    None
+}
+
+/// A command with a file operation: the operation holds only `hub.disk`, the shared state
+/// (`hub.ctx`) is locked only before and after it. `Err` gives back any other command.
+fn file_command(hub: &Hub, cmd: ClientMsg) -> Result<Option<Value>, ClientMsg> {
+    let unavailable = || Some(error_json("the web GUI state is not available"));
+    let send = |c: Command| {
+        let _ = hub.commands.send(c);
+    };
+    if !matches!(
+        cmd,
+        ClientMsg::Label { .. }
+            | ClientMsg::DeleteChannel { .. }
+            | ClientMsg::Rec { .. }
+            | ClientMsg::ClearActivity
+            | ClientMsg::DeleteActivity { .. }
+            | ClientMsg::Recordings { .. }
+            | ClientMsg::RecFiles { .. }
+            | ClientMsg::RecDeleteAll { .. }
+            | ClientMsg::RecDelete { .. }
+    ) {
+        return Err(cmd);
+    }
+    let Ok(disk) = hub.disk.lock() else {
+        return Ok(unavailable());
+    };
+    // The state after the file operation: the reply is built from it.
+    let state = || hub.ctx.lock().ok();
+    let was_digi = |freq: u64| state().is_some_and(|ctx| ctx.digi_near(freq));
+    Ok(match cmd {
+        ClientMsg::Label { freq, name, digi } => {
+            let name = clean_text(&name);
+            if name.is_empty() && !digi {
+                return Ok(Some(error_json(
+                    "the name is empty (with the digital mode it may be)",
+                )));
+            }
+            let name = (!name.is_empty()).then_some(name.as_str());
+            let was = was_digi(freq);
+            let written = match disk.write_label(freq, name, digi) {
+                Ok(w) => w,
+                Err(e) => return Ok(Some(error_json(&e))),
+            };
+            if digi != was {
+                send(Command::SetDigi {
+                    freq: written,
+                    digi,
+                });
+            }
+            let Some(mut ctx) = state() else {
+                return Ok(unavailable());
+            };
+            ctx.note_label(written, name, digi);
+            let activity = activity_json(&ctx);
+            hub.send(scan_list_json(&ctx));
+            drop(ctx);
+            // The names in the history and the lock view change at once.
+            resend_history(hub);
+            Some(activity)
+        }
+        ClientMsg::DeleteChannel { freq, activity } => {
+            let was = was_digi(freq);
+            let deleted = match disk.delete_entry(freq) {
+                Ok(f) => f,
+                Err(e) => return Ok(Some(error_json(&e))),
+            };
+            if was {
+                send(Command::SetDigi {
+                    freq: deleted,
+                    digi: false,
+                });
+            }
+            let log = if activity {
+                disk.delete_activity(freq)
+            } else {
+                Ok(())
+            };
+            let Some(mut ctx) = state() else {
+                return Ok(unavailable());
+            };
+            ctx.forget_channel(deleted);
+            let reply = match log {
+                Ok(()) => activity_json(&ctx),
+                Err(e) => error_json(&e),
+            };
+            hub.send(scan_list_json(&ctx));
+            drop(ctx);
+            resend_history(hub);
+            Some(reply)
+        }
+        ClientMsg::Rec { freq, on } => {
+            if let Err(e) = disk.set_rec(freq, on) {
+                return Ok(Some(error_json(&e)));
+            }
+            let Some(ctx) = state() else {
+                return Ok(unavailable());
+            };
+            let activity = activity_json(&ctx);
+            hub.send(scan_list_json(&ctx));
+            drop(ctx);
+            resend_history(hub);
+            Some(activity)
+        }
+        ClientMsg::ClearActivity | ClientMsg::DeleteActivity { .. } => {
+            let done = match cmd {
+                ClientMsg::DeleteActivity { freq } => disk.delete_activity(freq),
+                _ => disk.clear_activity(),
+            };
+            match (done, state()) {
+                (Err(e), _) => Some(error_json(&e)),
+                (Ok(()), Some(ctx)) => Some(activity_json(&ctx)),
+                (Ok(()), None) => unavailable(),
+            }
+        }
         ClientMsg::Recordings { refresh } => {
             if refresh {
-                ctx.refresh_recordings();
+                disk.refresh_recordings();
             }
-            return Some(recordings_json(&ctx));
+            state().map_or_else(unavailable, |ctx| Some(recordings_json(&ctx)))
         }
         ClientMsg::RecFiles { channel, refresh } => {
             if refresh {
-                ctx.refresh_recordings();
+                disk.refresh_recordings();
             }
-            return Some(rec_files_json(&ctx, channel));
+            state().map_or_else(unavailable, |ctx| Some(rec_files_json(&ctx, channel)))
         }
         ClientMsg::RecDeleteAll { channel } => {
-            let error = match ctx.delete_all_recordings(channel) {
+            let error = match disk.delete_all_recordings(channel) {
                 Ok((log, error)) => {
                     send(log);
                     error
                 }
                 Err(e) => Some(e),
             };
-            return Some(match (error, channel) {
-                (Some(e), _) => error_json(&e),
-                (None, None) => recordings_json(&ctx),
-                (None, Some(ch)) => rec_files_json(&ctx, ch),
-            });
+            match (error, channel, state()) {
+                (Some(e), _, _) => Some(error_json(&e)),
+                (None, _, None) => unavailable(),
+                (None, None, Some(ctx)) => Some(recordings_json(&ctx)),
+                (None, Some(ch), Some(ctx)) => Some(rec_files_json(&ctx, ch)),
+            }
         }
-        ClientMsg::RecDelete { id, channel } => match ctx.delete_recording(id) {
+        ClientMsg::RecDelete { id, channel } => match disk.delete_recording(id) {
             Ok(path) => {
                 send(Command::RecordingDeleted(path));
-                return Some(rec_files_json(&ctx, channel));
+                state().map_or_else(unavailable, |ctx| Some(rec_files_json(&ctx, channel)))
             }
-            Err(e) => return Some(error_json(&e)),
+            Err(e) => Some(error_json(&e)),
         },
-    }
-    None
+        other => return Err(other),
+    })
 }
 
 fn error_json(msg: &str) -> Value {
@@ -1641,6 +1714,10 @@ mod tests {
 
     impl TestServer {
         fn start() -> Self {
+            Self::start_with(crate::ui::test_context())
+        }
+
+        fn start_with(ctx: UiContext) -> Self {
             let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
             let (cmd_tx, _) = crossbeam_channel::unbounded();
             let server = super::start(
@@ -1650,8 +1727,9 @@ mod tests {
                     local_audio: false,
                     audio_rate: 48_000.0,
                     exclude_wide: 1,
+                    warnings: crate::log::Warnings::new().0,
                 },
-                crate::ui::test_context(),
+                ctx,
                 ev_rx,
                 cmd_tx,
                 None,
@@ -1737,6 +1815,135 @@ mod tests {
         assert_eq!(server.status("/icons/icon-192.png", &[]), 200);
         // Behind a reverse proxy the page has the public name as its origin.
         assert_eq!(server.ws(&t, &["Origin: https://rfscan.example.org"]), 101);
+    }
+
+    /// A minimal WebSocket client: text messages only, a read timeout instead of blocking.
+    struct Browser(std::net::TcpStream);
+
+    impl Browser {
+        /// Connects to `/ws` with the token; `None` when the server does not answer in time.
+        fn connect(server: &TestServer) -> Option<Browser> {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", server.port)).ok()?;
+            s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+            let req = format!(
+                "GET /ws?t={} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                server.token, server.port
+            );
+            s.write_all(req.as_bytes()).ok()?;
+            // The response headers, byte by byte up to the empty line.
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                s.read_exact(&mut b).ok()?;
+                head.push(b[0]);
+            }
+            head.starts_with(b"HTTP/1.1 101").then_some(Browser(s))
+        }
+
+        /// Sends a command (a masked text frame, as browsers do).
+        fn send(&mut self, text: &str) {
+            use std::io::Write;
+            let mask = [1u8, 2, 3, 4];
+            let mut f = vec![0x81];
+            match text.len() {
+                n @ 0..126 => f.push(0x80 | n as u8),
+                n => {
+                    f.push(0x80 | 126);
+                    f.extend_from_slice(&(n as u16).to_be_bytes());
+                }
+            }
+            f.extend_from_slice(&mask);
+            f.extend(text.bytes().enumerate().map(|(i, c)| c ^ mask[i % 4]));
+            self.0.write_all(&f).unwrap();
+        }
+
+        /// The next text message, `None` after the timeout.
+        fn recv(&mut self) -> Option<Value> {
+            use std::io::Read;
+            loop {
+                let mut h = [0u8; 2];
+                self.0.read_exact(&mut h).ok()?;
+                let len = match h[1] & 0x7f {
+                    126 => {
+                        let mut l = [0u8; 2];
+                        self.0.read_exact(&mut l).ok()?;
+                        u16::from_be_bytes(l) as usize
+                    }
+                    127 => {
+                        let mut l = [0u8; 8];
+                        self.0.read_exact(&mut l).ok()?;
+                        u64::from_be_bytes(l) as usize
+                    }
+                    n => n as usize,
+                };
+                let mut data = vec![0u8; len];
+                self.0.read_exact(&mut data).ok()?;
+                if h[0] & 0x0f == 1 {
+                    return serde_json::from_slice(&data).ok();
+                }
+            }
+        }
+
+        /// The next message of type `t`, skipping the others; `None` after the timeout.
+        fn wait_for(&mut self, t: &str) -> Option<Value> {
+            loop {
+                let m = self.recv()?;
+                if m["t"] == t {
+                    return Some(m);
+                }
+            }
+        }
+    }
+
+    /// A command whose file operation waits (here for the activity log, held by another
+    /// thread as when the scanner saves it) does not stop the server: another browser still
+    /// connects and gets the scanner events; afterwards the commands of the waiting browser are
+    /// answered in the order they were sent.
+    #[test]
+    fn file_operation_does_not_stop_the_server() {
+        let dir = std::env::temp_dir().join(format!("rfscan-web-disk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = crate::ui::test_context();
+        ctx.activity_path = dir.join("rfscan-activity.txt");
+        let activity = ctx.activity.clone();
+        let server = TestServer::start_with(ctx);
+        let mut a = Browser::connect(&server).unwrap();
+        a.wait_for("scan_list").unwrap();
+
+        let held = activity.lock().unwrap();
+        a.send(r#"{"c":"clear_activity"}"#);
+        a.send(r#"{"c":"recordings","refresh":false}"#);
+        std::thread::sleep(Duration::from_millis(300));
+        let b = Browser::connect(&server);
+        assert!(
+            b.is_some(),
+            "a new browser connects during the file operation"
+        );
+        let mut b = b.unwrap();
+        assert!(b.wait_for("scan_list").is_some(), "it gets the snapshot");
+        let events = server.events.as_ref().unwrap();
+        events.send(UiEvent::ExclusionsChanged).unwrap();
+        assert!(
+            b.wait_for("exclusions").is_some(),
+            "the scanner events reach the other browser"
+        );
+        drop(held);
+
+        let mut replies = Vec::new();
+        while replies.last().is_none_or(|t| t != "recordings") {
+            let m = a.recv().expect("the replies arrive after the release");
+            if let Some(t @ ("activity" | "recordings")) = m["t"].as_str() {
+                replies.push(t.to_string());
+            }
+        }
+        assert_eq!(replies, ["activity", "recordings"], "in the order sent");
+        assert!(
+            dir.join("rfscan-activity.txt").exists(),
+            "the empty log is saved"
+        );
+        drop(server);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The token: `--web-token` wins and is not saved; otherwise the file in the configuration

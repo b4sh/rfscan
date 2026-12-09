@@ -966,6 +966,8 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
             "WARNING: --audio-device is ignored with --local-audio off"
         );
     }
+    // Warnings of the audio output and the web server: written to the log by the scanner.
+    let (warnings, warn_queue) = log::Warnings::new();
     let audio::Opened {
         out,
         audio: audio_tx,
@@ -978,6 +980,7 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
         cli.local_audio,
         cli.web_gui.0.is_some(),
         cli.record_dir.is_some(),
+        &warnings,
     )
     .map_err(anyhow::Error::msg)?;
     // Audio recording of the channels marked `rec` (--record-dir). The list is shared with the
@@ -1351,6 +1354,7 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
                     local_audio: cli.local_audio,
                     audio_rate: out.rate,
                     exclude_wide: cli.exclude_wide,
+                    warnings: warnings.clone(),
                 },
                 ctx.clone(),
                 web_rx,
@@ -1399,6 +1403,7 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
             ui: ui_link,
             recorder: rec.as_ref().map(|r| &r.link),
             scan_list: &scan,
+            warnings: Some(&warn_queue),
         },
         log,
     );
@@ -1417,6 +1422,7 @@ fn run_scan(cli: &Cli, src: &mut SoapySource, rate: f64, log: &mut Log) -> anyho
     if let Some(w) = web_server {
         w.join();
     }
+    log.take_warnings(&warn_queue);
     // Closing the message channel ends the DSP thread.
     drop(link);
     let _ = worker.join();

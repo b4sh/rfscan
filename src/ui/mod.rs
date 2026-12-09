@@ -152,24 +152,38 @@ impl UiContext {
         name: Option<&str>,
         digi: bool,
     ) -> Result<u64, String> {
-        let Some(path) = self.channels_path.clone() else {
+        let written = self.write_label(freq, name, digi)?;
+        self.note_label(written, name, digi);
+        Ok(written)
+    }
+
+    /// The file part of `set_label`: writes the entry, changes nothing in memory.
+    pub(crate) fn write_label(
+        &self,
+        freq: u64,
+        name: Option<&str>,
+        digi: bool,
+    ) -> Result<u64, String> {
+        let Some(path) = &self.channels_path else {
             return Err("no channel file path (use --channels-file)".into());
         };
-        let raster25 = self.is_raster25(freq);
-        let written = crate::channel_db::set_entry(
-            &path,
+        crate::channel_db::set_entry(
+            path,
             freq,
             NAME_TOLERANCE_HZ as f64,
             name,
             digi,
-            raster25,
-        )?;
+            self.is_raster25(freq),
+        )
+    }
+
+    /// The memory part of `set_label`: the name and `digi` of the entry written at `written`.
+    pub(crate) fn note_label(&mut self, written: u64, name: Option<&str>, digi: bool) {
         self.set_name(written, name);
         self.digi_db.retain(|&f| f != written);
         if digi {
             self.digi_db.push(written);
         }
-        Ok(written)
     }
 
     /// Whether the channel at `hz` is saved: named, `digi` or `rec` in the channel file.
@@ -180,16 +194,26 @@ impl UiContext {
     /// Deletes the channel nearest to `freq` from the channel file: its name, `digi` and `rec`
     /// are gone at once. Returns the frequency of the deleted entry.
     pub(crate) fn delete_channel(&mut self, freq: u64) -> Result<u64, String> {
+        let deleted = self.delete_entry(freq)?;
+        self.forget_channel(deleted);
+        Ok(deleted)
+    }
+
+    /// The file part of `delete_channel`: deletes the entry, changes nothing in memory.
+    pub(crate) fn delete_entry(&self, freq: u64) -> Result<u64, String> {
         let Some(path) = &self.channels_path else {
             return Err("no channel file path (use --channels-file)".into());
         };
-        let deleted = crate::channel_db::delete_entry(path, freq, NAME_TOLERANCE_HZ as f64)?;
+        crate::channel_db::delete_entry(path, freq, NAME_TOLERANCE_HZ as f64)
+    }
+
+    /// The memory part of `delete_channel`: the entry at `deleted` has no name, `digi` or `rec`.
+    pub(crate) fn forget_channel(&mut self, deleted: u64) {
         self.set_name(deleted, None);
         self.digi_db.retain(|&f| f != deleted);
         if let Ok(mut list) = self.rec_list.lock() {
             list.retain(|&f| f != deleted);
         }
-        Ok(deleted)
     }
 
     /// Whether the channel at `hz` is marked `rec` (its audio is recorded).

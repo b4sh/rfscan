@@ -238,6 +238,33 @@ impl Log {
     }
 }
 
+/// Warnings of the threads that cannot write to the log (the audio output, the web server):
+/// they queue here and the thread that owns the log writes them, so they reach the console
+/// only while it is the console's (not over the TUI) and go to the log file.
+#[derive(Clone)]
+pub struct Warnings(crossbeam_channel::Sender<String>);
+
+impl Warnings {
+    /// The sender for the other threads and the queue for `Log::take_warnings`.
+    pub fn new() -> (Self, crossbeam_channel::Receiver<String>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        (Warnings(tx), rx)
+    }
+
+    pub fn warn(&self, text: String) {
+        let _ = self.0.send(text);
+    }
+}
+
+impl Log {
+    /// Writes the queued warnings of the other threads, like `logwarn!`.
+    pub fn take_warnings(&mut self, queue: &crossbeam_channel::Receiver<String>) {
+        while let Ok(text) = queue.try_recv() {
+            self.line(Level::Debug, true, format_args!("{text}"));
+        }
+    }
+}
+
 /// Local time of `at` (an instant in the past or now).
 fn local_time(at: Instant) -> chrono::DateTime<chrono::Local> {
     let ago = Instant::now().saturating_duration_since(at);
@@ -425,6 +452,31 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         text
+    }
+
+    /// A warning of another thread goes to the log file, and not to the console while the TUI
+    /// owns it.
+    #[test]
+    fn warnings_of_other_threads_go_to_the_log() {
+        let dir = std::env::temp_dir().join(format!("rfscan-log-warn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rfscan.log");
+        let (warnings, queue) = Warnings::new();
+        let other = warnings.clone();
+        std::thread::spawn(move || other.warn("WARNING: audio stream error: gone".into()))
+            .join()
+            .unwrap();
+        {
+            let mut log = Log::open(&path, Level::Debug).unwrap();
+            log.set_console(false);
+            log.take_warnings(&queue);
+            assert!(!log.printed, "nothing on the console under the TUI");
+            log.take_warnings(&queue);
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(text.contains("WARNING: audio stream error: gone"), "{text}");
     }
 
     #[test]

@@ -486,6 +486,8 @@ pub struct Session<'a> {
     pub recorder: Option<&'a crate::recorder::Link>,
     /// The scan list: items switched on and off (and ranges named) from the interfaces.
     pub scan_list: &'a SharedScanList,
+    /// Warnings of the audio output and the web server, written to the log here.
+    pub warnings: Option<&'a crossbeam_channel::Receiver<String>>,
 }
 
 /// Per window in scan order: whether it has a measured channel switched on, and the bandwidth
@@ -651,6 +653,7 @@ pub fn run(
         ui,
         recorder,
         scan_list,
+        warnings,
     } = session;
     // The entry threshold can change live from the UI.
     let mut cfg = cfg.clone();
@@ -1455,8 +1458,11 @@ pub fn run(
             }
         }
         if now >= save_at {
-            save_activity(activity, activity_path);
+            save_activity(activity, activity_path, log);
             save_at = now + ACTIVITY_SAVE_INTERVAL;
+        }
+        if let Some(w) = warnings {
+            log.take_warnings(w);
         }
         if let Some((at, before)) = overflow_check
             && now >= at
@@ -1494,7 +1500,10 @@ pub fn run(
             );
         }
     }
-    save_activity(activity, activity_path);
+    save_activity(activity, activity_path, log);
+    if let Some(w) = warnings {
+        log.take_warnings(w);
+    }
     failure.map_or(Ok(()), Err)
 }
 
@@ -1534,12 +1543,13 @@ fn is_local_max(powers_db: &[f32], freqs: &[u64], j: usize, spacing: f64) -> boo
 }
 
 /// Saves the activity log if it changed. A write error only produces a warning.
-pub fn save_activity(activity: &Mutex<ActivityLog>, path: &Path) {
-    if let Ok(mut log) = activity.lock()
-        && log.is_dirty()
-        && let Err(e) = log.save(path)
-    {
-        eprintln!("WARNING: {e}");
+pub fn save_activity(activity: &Mutex<ActivityLog>, path: &Path, log: &mut Log) {
+    let saved = match activity.lock() {
+        Ok(mut a) if a.is_dirty() => a.save(path),
+        _ => Ok(()),
+    };
+    if let Err(e) = saved {
+        logwarn!(log, "WARNING: {e}");
     }
 }
 
@@ -1916,6 +1926,7 @@ mod scan_list_tests {
                         }),
                         recorder,
                         scan_list: &list,
+                        warnings: None,
                     },
                     &mut log,
                 )
@@ -2288,6 +2299,27 @@ mod scan_list_tests {
         // Measured by the scanner: the tail starts at a block it pushed.
         assert_eq!(seen.stops[1].0, 2);
         assert_eq!(seen.stops[1].1 % 1024, 0);
+    }
+
+    /// An activity log that cannot be saved gives a warning in the log (not printed over the
+    /// TUI).
+    #[test]
+    fn failed_activity_save_warns_in_the_log() {
+        let dir = std::env::temp_dir().join(format!("rfscan-save-warn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("rfscan.log");
+        let activity = Mutex::new(ActivityLog::default());
+        activity.lock().unwrap().add_seconds(145_500_000, 2.0);
+        {
+            let mut log = Log::open(&log_path, crate::log::Level::Debug).unwrap();
+            log.set_console(false);
+            // A file where the directory should be: the save fails.
+            std::fs::write(dir.join("file"), "").unwrap();
+            save_activity(&activity, &dir.join("file").join("activity.txt"), &mut log);
+        }
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(text.contains("WARNING"), "{text}");
     }
 
     /// An error of the receiver during an activity (no samples) ends the scanner like a normal
