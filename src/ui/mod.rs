@@ -332,6 +332,7 @@ impl UiContext {
                     .and_then(|f| self.name_near(f).map(str::to_string))
                     .or_else(|| c.dir_label()),
                 count: c.files.len(),
+                listed: c.files.len().min(crate::recordings::LIST_MAX),
                 total: c.total_seconds(),
                 last: c
                     .last()
@@ -1542,7 +1543,10 @@ pub(crate) struct RecChannelRow {
     pub(crate) id: u64,
     pub(crate) label: String,
     pub(crate) name: Option<String>,
+    /// Files on the disk.
     pub(crate) count: usize,
+    /// Files listed (at most `recordings::LIST_MAX`).
+    pub(crate) listed: usize,
     pub(crate) total: f64,
     pub(crate) last: String,
 }

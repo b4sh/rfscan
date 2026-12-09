@@ -541,32 +541,34 @@ fn play(
     None
 }
 
+/// A recording file as the recorder writes it, with `samples` μ-law samples (for tests).
+#[cfg(test)]
+pub(crate) fn write_wav(path: &Path, samples: usize) {
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&((50 + samples) as u32).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&18u32.to_le_bytes());
+    for v in [7u16, 1] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(&8000u32.to_le_bytes());
+    b.extend_from_slice(&8000u32.to_le_bytes());
+    for v in [1u16, 8, 0] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    b.extend_from_slice(b"fact");
+    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(&(samples as u32).to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&(samples as u32).to_le_bytes());
+    b.resize(b.len() + samples, 0xFF);
+    std::fs::write(path, b).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn write_wav(path: &Path, samples: usize) {
-        let mut b = Vec::new();
-        b.extend_from_slice(b"RIFF");
-        b.extend_from_slice(&((50 + samples) as u32).to_le_bytes());
-        b.extend_from_slice(b"WAVEfmt ");
-        b.extend_from_slice(&18u32.to_le_bytes());
-        for v in [7u16, 1] {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
-        b.extend_from_slice(&8000u32.to_le_bytes());
-        b.extend_from_slice(&8000u32.to_le_bytes());
-        for v in [1u16, 8, 0] {
-            b.extend_from_slice(&v.to_le_bytes());
-        }
-        b.extend_from_slice(b"fact");
-        b.extend_from_slice(&4u32.to_le_bytes());
-        b.extend_from_slice(&(samples as u32).to_le_bytes());
-        b.extend_from_slice(b"data");
-        b.extend_from_slice(&(samples as u32).to_le_bytes());
-        b.resize(b.len() + samples, 0xFF);
-        std::fs::write(path, b).unwrap();
-    }
 
     #[test]
     fn ulaw_round_trip() {

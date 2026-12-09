@@ -696,6 +696,13 @@ impl SdrSource for SoapySource {
         &self.rates
     }
 
+    fn sample_rate_ranges(&self) -> Vec<(f64, f64)> {
+        self.dev
+            .get_sample_rate_range(RX, self.channel)
+            .map(|r| r.iter().map(|r| (r.minimum, r.maximum)).collect())
+            .unwrap_or_default()
+    }
+
     fn set_sample_rate(&mut self, hz: f64) -> Result<f64, SdrError> {
         // A rate from the list or from the continuous ranges (e.g. an RTL-SDR lists 2.56 MSps but
         // accepts 2.4 MSps from its 0.9-3.2 MSps range).

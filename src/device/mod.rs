@@ -114,6 +114,10 @@ pub enum SdrError {
 pub trait SdrSource {
     /// Sample rates reported by the device (Hz, ascending).
     fn sample_rates(&self) -> &[f64];
+    /// Continuous sample rate ranges reported by the device (minimum, maximum in Hz).
+    fn sample_rate_ranges(&self) -> Vec<(f64, f64)> {
+        Vec::new()
+    }
     fn set_sample_rate(&mut self, hz: f64) -> Result<f64, SdrError>;
     fn set_frequency(&mut self, hz: f64) -> Result<f64, SdrError>;
     /// Fast retune for the hot loop: no validation and no read-back of the actual value. The

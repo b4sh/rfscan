@@ -231,6 +231,66 @@ fn entry_line(e: &ChannelEntry, comment: Option<&str>) -> String {
     s
 }
 
+/// The line `body` of the entry `old` changed to `new`: the frequency text and the text of every
+/// field that does not change stay as written, in their order; an added field goes after the
+/// fields, before the name; a removed one goes without the others moving; `digi` replaces the
+/// mode word. The comment stays.
+fn edited_line(
+    body: &str,
+    old: &ChannelEntry,
+    new: &ChannelEntry,
+    comment: Option<&str>,
+) -> String {
+    let (fields, _) = split_comment(body.trim_start_matches('\u{feff}'));
+    let mut words: Vec<String> = match tokenize(fields) {
+        Ok((words, _)) if !words.is_empty() => words.iter().map(|w| w.to_string()).collect(),
+        _ => return entry_line(new, comment),
+    };
+    // The position of a field word, after the frequency.
+    fn find(words: &[String], is: impl Fn(&str) -> bool) -> Option<usize> {
+        words.iter().skip(1).position(|w| is(w)).map(|i| i + 1)
+    }
+    // Replaces, removes or appends the word of a field.
+    fn set(words: &mut Vec<String>, at: Option<usize>, word: Option<String>) {
+        match (at, word) {
+            (Some(i), Some(w)) => words[i] = w,
+            (Some(i), None) => {
+                words.remove(i);
+            }
+            (None, Some(w)) => words.push(w),
+            (None, None) => {}
+        }
+    }
+    if old.mode != new.mode {
+        let at = find(&words, |w| Modulation::parse(w).is_some());
+        set(
+            &mut words,
+            at,
+            new.mode.map(|m| m.name().to_ascii_lowercase()),
+        );
+    }
+    if old.bw != new.bw {
+        let at = find(&words, |w| w.starts_with("bw="));
+        set(&mut words, at, new.bw.map(|b| format!("bw={b}")));
+    }
+    for (is, word) in [(new.rec, "rec"), (new.off, "off")] {
+        let at = find(&words, |w| w == word);
+        if is != at.is_some() {
+            set(&mut words, at, is.then(|| word.to_string()));
+        }
+    }
+    let mut s = words.join(" ");
+    if let Some(name) = &new.name {
+        s.push(' ');
+        s.push_str(&quoted(name));
+    }
+    if let Some(c) = comment {
+        s.push_str("  ");
+        s.push_str(c.trim_end());
+    }
+    s
+}
+
 /// Gives the channel at `freq` the name `name` (`None`: no name) and the `digi` mode or not in
 /// the file `path`: the entry nearest to `freq` within `tolerance` Hz is changed
 /// (its frequency text, `bw=`, `rec` and a mode other than `digi` are kept), otherwise a new
@@ -373,7 +433,7 @@ fn rewrite_many(
                 }
                 let mut new = (*e).clone();
                 change(&mut new);
-                out.push_str(&entry_line(&new, comment));
+                out.push_str(&edited_line(body, e, &new, comment));
                 out.push_str(if ending.is_empty() { "\n" } else { ending });
             }
             None => out.push_str(line),
@@ -499,6 +559,67 @@ mod tests {
     }
 
     /// Deleting removes the line and its duplicates; comments and other lines stay.
+    /// Changing an entry keeps the text of the fields that do not change, in their order, and
+    /// the comment; an added field goes before the name, a removed one goes without the others
+    /// moving.
+    #[test]
+    fn changed_entries_keep_their_text() {
+        let dir = std::env::temp_dir().join(format!("rfscan-cdb-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        std::fs::write(
+            &path,
+            "118.100 am bw=10k rec \"OLD\"  # note\n\
+             bw=12.5k fm 145.500\n\
+             145.500 bw=12.5k fm \"CALLING\"\n\
+             145.600 fm\n\
+             433.450 off digi bw=12.5k\n",
+        )
+        .unwrap();
+        let line = |n: usize| {
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .nth(n)
+                .unwrap()
+                .to_string()
+        };
+        // The name changes, the rest stays as written.
+        set_entry(&path, 118_100_000, 4_000.0, Some("NEW"), false, false).unwrap();
+        assert_eq!(line(0), "118.100 am bw=10k rec \"NEW\"  # note");
+        // `rec` on and off: only that word.
+        set_rec(&path, 145_500_000, 4_000.0, true, false).unwrap();
+        assert_eq!(line(2), "145.500 bw=12.5k fm rec \"CALLING\"");
+        set_rec(&path, 145_500_000, 4_000.0, false, false).unwrap();
+        assert_eq!(line(2), "145.500 bw=12.5k fm \"CALLING\"");
+        // `off` on and off.
+        set_off(&path, &[145_500_000], 4_000.0, true).unwrap();
+        assert_eq!(line(2), "145.500 bw=12.5k fm off \"CALLING\"");
+        set_off(&path, &[145_500_000], 4_000.0, false).unwrap();
+        assert_eq!(line(2), "145.500 bw=12.5k fm \"CALLING\"");
+        // `digi` replaces the mode word and goes away again; the name is kept.
+        set_entry(&path, 145_500_000, 4_000.0, Some("CALLING"), true, false).unwrap();
+        assert_eq!(line(2), "145.500 bw=12.5k digi \"CALLING\"");
+        set_entry(&path, 145_500_000, 4_000.0, Some("CALLING"), false, false).unwrap();
+        assert_eq!(line(2), "145.500 bw=12.5k \"CALLING\"");
+        // An entry without a name gets it at the end; `digi` is added after the fields.
+        set_entry(&path, 145_600_000, 4_000.0, Some("R0"), false, false).unwrap();
+        assert_eq!(line(3), "145.600 fm \"R0\"");
+        set_entry(&path, 145_600_000, 4_000.0, None, false, false).unwrap();
+        assert_eq!(line(3), "145.600 fm");
+        set_rec(&path, 433_450_000, 4_000.0, true, false).unwrap();
+        assert_eq!(line(4), "433.450 off digi bw=12.5k rec");
+        set_entry(&path, 433_450_000, 4_000.0, None, false, false).unwrap();
+        assert_eq!(line(4), "433.450 off bw=12.5k rec");
+        set_entry(&path, 433_450_000, 4_000.0, None, true, false).unwrap();
+        assert_eq!(line(4), "433.450 off bw=12.5k rec digi");
+        // An unreadable line stays as it is; a new entry is written as before.
+        assert_eq!(line(1), "bw=12.5k fm 145.500");
+        set_rec(&path, 438_800_000, 4_000.0, true, false).unwrap();
+        assert_eq!(line(5), "438.800 rec");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The last airband channel is written as its channel number and read back unchanged.
     #[test]
     fn last_airband_channel_round_trip() {
@@ -562,7 +683,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             text,
-            "\u{feff}# channels\r\n145.500 nfm off \"A\"  # note\r\nnot a line\r\n145.600 off\r\n145.700 off\n"
+            "\u{feff}# channels\r\n145.500 fm off \"A\"  # note\r\nnot a line\r\n145.600 off\r\n145.700 off\n"
         );
         // Naming, digi and rec keep `off`.
         set_entry(&path, 145_500_000, 4_000.0, Some("B"), true, false).unwrap();

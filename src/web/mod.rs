@@ -1160,6 +1160,7 @@ fn recordings_json(ctx: &UiContext) -> Value {
                 "label": c.label,
                 "name": c.name,
                 "count": c.count,
+                "listed": c.listed,
                 "total": format_duration(Duration::from_secs_f64(c.total)),
                 "last": c.last,
             })
@@ -1759,6 +1760,38 @@ mod tests {
         assert_eq!(src, TokenSource::Random);
         assert!(t3.len() == 32 && t3 != t1);
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// The recordings messages carry the number of files on the disk and of those listed, so the
+    /// page can name both in the Delete all confirmation.
+    #[test]
+    fn recordings_count_and_listed() {
+        use crate::recordings::{LIST_MAX, Library, write_wav};
+        let root = std::env::temp_dir().join(format!("rfscan-rec-listed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in ["145.500-A", "433.450-B"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        for i in 0..LIST_MAX + 2 {
+            let (h, m, s) = (i / 3600, i / 60 % 60, i % 60);
+            write_wav(
+                &root.join(format!("145.500-A/20261020-{h:02}{m:02}{s:02}.wav")),
+                8,
+            );
+        }
+        write_wav(&root.join("433.450-B/20261020-100000.wav"), 8);
+        let mut ctx = crate::ui::test_context();
+        ctx.recordings = Some(Arc::new(Mutex::new(Library::scan(&root))));
+        let rec = recordings_json(&ctx);
+        let items = rec["items"].as_array().unwrap();
+        let big = items.iter().find(|c| c["count"] == LIST_MAX + 2).unwrap();
+        assert_eq!(big["listed"], LIST_MAX);
+        let small = items.iter().find(|c| c["count"] == 1).unwrap();
+        assert_eq!(small["listed"], 1);
+        let files = rec_files_json(&ctx, big["id"].as_u64().unwrap());
+        assert_eq!(files["count"], LIST_MAX + 2);
+        assert_eq!(files["items"].as_array().unwrap().len(), LIST_MAX);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A deleted channel loses its name, `digi` and `rec` at once; others stay saved.

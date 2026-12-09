@@ -145,6 +145,15 @@ fn default_channel_bw(mode: plan::Modulation) -> f64 {
     }
 }
 
+/// The default sample rate: the highest listed one; without a list the highest upper limit of
+/// the ranges (a list wins even when a range reaches higher: the listed rates are the ones the
+/// driver recommends).
+fn default_sample_rate(list: &[f64], ranges: &[(f64, f64)]) -> Option<f64> {
+    list.last()
+        .copied()
+        .or_else(|| ranges.iter().map(|r| r.1).reduce(f64::max))
+}
+
 /// Width of a listed channel in `mode`: its own `bw=`, then the channel file `bw=`, then `--bw`,
 /// then the mode default.
 fn list_channel_bw(
@@ -267,8 +276,15 @@ fn apply_channel_db(
 /// a warning (`apply_channel_db`).
 const OFF_GRID: f64 = 0.01;
 
-/// Checks the channel bw: an error when wider than the window; a warning above 25 kHz.
-fn check_bw(log: &mut Log, what: &str, bw: f64, width: u64) -> anyhow::Result<()> {
+/// Checks the channel bw: an error when wider than the window; a warning above 25 kHz in NFM
+/// and digi.
+fn check_bw(
+    log: &mut Log,
+    what: &str,
+    mode: plan::Modulation,
+    bw: f64,
+    width: u64,
+) -> anyhow::Result<()> {
     if bw > width as f64 {
         bail!(
             "{what}: bw {} kHz is wider than the usable window band {} kHz",
@@ -276,14 +292,22 @@ fn check_bw(log: &mut Log, what: &str, bw: f64, width: u64) -> anyhow::Result<()
             width as f64 / 1e3
         );
     }
-    if bw > BW_WARN_HZ {
-        logwarn!(
-            log,
-            "WARNING: {what}: bw {} kHz above 25 kHz is unusual for NFM (WFM is not supported)",
-            bw / 1e3
-        );
+    if let Some(w) = wide_bw_warning(mode, bw) {
+        logwarn!(log, "WARNING: {what}: {w}");
     }
     Ok(())
+}
+
+/// The warning for a `bw` above 25 kHz in NFM or digi (wideband FM is not supported); AM may be
+/// wider.
+fn wide_bw_warning(mode: plan::Modulation, bw: f64) -> Option<String> {
+    (mode != plan::Modulation::Am && bw > BW_WARN_HZ).then(|| {
+        format!(
+            "bw {} kHz above 25 kHz is unusual for {} (WFM is not supported)",
+            bw / 1e3,
+            mode.name()
+        )
+    })
 }
 
 /// Channels of the --scan-channels mode (from the command line list or from the channel file),
@@ -385,7 +409,7 @@ fn resolve_range(cli: &Cli, a: &cli::RangeArg) -> plan::RangeSpec {
 
 /// Checks a range against the window band (an error) and warns about a bw below the step.
 fn check_range(log: &mut Log, what: &str, r: &plan::RangeSpec, width: u64) -> anyhow::Result<()> {
-    check_bw(log, what, r.bw, width)?;
+    check_bw(log, what, r.mode, r.bw, width)?;
     if r.bw < r.step.hz() - 0.5 {
         logwarn!(
             log,
@@ -459,6 +483,7 @@ fn prepare_plan(
             check_bw(
                 log,
                 &format!("channel {:.6} MHz", c.freq as f64 / 1e6),
+                c.mode,
                 c.bw,
                 width,
             )?;
@@ -1745,9 +1770,9 @@ Audio outputs (--audio-device):"
 
     let rate = match cli.sample_rate {
         Some(r) => r as f64,
-        None => match src.sample_rates().last() {
-            Some(&r) => r,
-            None => bail!("the device did not report a list of sample rates, use --sample-rate"),
+        None => match default_sample_rate(src.sample_rates(), &src.sample_rate_ranges()) {
+            Some(r) => r,
+            None => bail!("the device reported no sample rates, use --sample-rate"),
         },
     };
     let rate = src.set_sample_rate(rate)?;
@@ -2109,6 +2134,36 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    /// The default sample rate: the last listed one (also with a higher range), else the
+    /// highest upper limit of the ranges, else none.
+    #[test]
+    fn default_sample_rate_from_list_or_ranges() {
+        let ranges = [(900_000.0, 3_200_000.0), (225_001.0, 300_000.0)];
+        assert_eq!(
+            default_sample_rate(&[1_024_000.0, 2_560_000.0], &ranges),
+            Some(2_560_000.0)
+        );
+        assert_eq!(default_sample_rate(&[], &ranges), Some(3_200_000.0));
+        assert_eq!(
+            default_sample_rate(&[], &[(2_000_000.0, 10_000_000.0)]),
+            Some(10_000_000.0)
+        );
+        assert_eq!(default_sample_rate(&[], &[]), None);
+    }
+
+    /// A bw above 25 kHz warns only in NFM and digi (wideband FM is not supported); AM may be
+    /// wide.
+    #[test]
+    fn wide_bw_warns_only_in_fm_and_digi() {
+        let w = wide_bw_warning(Modulation::Nfm, 30_000.0).unwrap();
+        assert!(w.contains("30 kHz") && w.contains("NFM"), "{w}");
+        let w = wide_bw_warning(Modulation::Digi, 50_000.0).unwrap();
+        assert!(w.contains("50 kHz") && w.contains("DIGI"), "{w}");
+        assert_eq!(wide_bw_warning(Modulation::Am, 30_000.0), None);
+        assert_eq!(wide_bw_warning(Modulation::Nfm, 25_000.0), None);
+        assert_eq!(wide_bw_warning(Modulation::Digi, 25_000.0), None);
     }
 
     /// Range bw: range bw=, then --bw, then the step (AM included).

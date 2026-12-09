@@ -301,21 +301,22 @@ fn confirm_popup(
         super::ConfirmAction::DeleteAllRecordings(ch) => {
             let chans = app.ctx.rec_channels();
             let (title, count) = match ch.and_then(|ch| chans.iter().find(|c| c.id == ch)) {
-                Some(c) => (
-                    format!(
-                        " delete all recordings of {} MHz{} ",
+                Some(c) => {
+                    let what = format!(
+                        "{} MHz{}",
                         c.label,
                         c.name
                             .as_deref()
                             .map(|n| format!(" {n}"))
                             .unwrap_or_default()
-                    ),
-                    c.count,
-                ),
-                None => (
-                    " delete all recordings ".to_string(),
-                    chans.iter().map(|c| c.count).sum(),
-                ),
+                    );
+                    (delete_all_title(Some(&what), c.count, c.listed), c.count)
+                }
+                None => {
+                    let count = chans.iter().map(|c| c.count).sum();
+                    let listed = chans.iter().map(|c| c.listed).sum();
+                    (delete_all_title(None, count, listed), count)
+                }
             };
             (
                 title,
@@ -1530,6 +1531,17 @@ const REC_FILE_KEYS: [&str; 6] = [
 ];
 
 /// `1 file`, `24 files`.
+/// The title of the Delete all confirmation: of one channel (`what`) or of all; the number of
+/// files on the disk when more than are listed (Delete all deletes them all).
+fn delete_all_title(what: Option<&str>, count: usize, listed: usize) -> String {
+    let of = what.map_or_else(String::new, |w| format!(" of {w}"));
+    if count > listed {
+        format!(" delete all {count} recordings{of} ({listed} listed) ")
+    } else {
+        format!(" delete all recordings{of} ")
+    }
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -1845,7 +1857,25 @@ fn exclusions_screen(f: &mut Frame, inner: Rect, app: &App) {
 
 #[cfg(test)]
 mod tests {
-    use super::khz;
+    use super::{delete_all_title, khz};
+
+    /// The confirmation of Delete all names the number on the disk when not all are listed.
+    #[test]
+    fn delete_all_title_names_unlisted_files() {
+        assert_eq!(delete_all_title(None, 3, 3), " delete all recordings ");
+        assert_eq!(
+            delete_all_title(None, 1200, 500),
+            " delete all 1200 recordings (500 listed) "
+        );
+        assert_eq!(
+            delete_all_title(Some("145.500 MHz CALLING"), 2, 2),
+            " delete all recordings of 145.500 MHz CALLING "
+        );
+        assert_eq!(
+            delete_all_title(Some("145.500 MHz"), 501, 500),
+            " delete all 501 recordings of 145.500 MHz (500 listed) "
+        );
+    }
 
     #[test]
     fn khz_is_rounded() {

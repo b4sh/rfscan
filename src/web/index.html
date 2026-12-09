@@ -1175,8 +1175,12 @@ $("recBack").onclick = () => { recView = null; S.recFiles = null; renderRecs(); 
 $("recDelAll").onclick = () => {
   const ch = recView, files = ch !== null && S.recFiles && S.recFiles.channel === ch ? S.recFiles : null;
   const n = files ? files.count : S.recs.reduce((s, c) => s + c.count, 0);
-  const what = files ? `all recordings of ${files.label} ${files.name || ""}` : "all recordings";
-  confirmBox(`Delete ${what.trim()}?`, `${plural(n, "file is", "files are")} deleted from the disk (not the one being recorded). This cannot be undone.`, () => {
+  // Delete all deletes also the files not listed: name their number when there are such.
+  const listed = files ? files.items.length : S.recs.reduce((s, c) => s + c.listed, 0);
+  const all = n > listed ? `all ${n} recordings` : "all recordings";
+  const of = files ? ` of ${files.label} ${files.name || ""}`.trimEnd() : "";
+  const what = `${all}${of}${n > listed ? ` (${listed} listed)` : ""}`;
+  confirmBox(`Delete ${what}?`, `${plural(n, "file is", "files are")} deleted from the disk (not the one being recorded). This cannot be undone.`, () => {
     if (Play_.id !== null && (ch === null || (files && files.items.some(f => f.id === Play_.id)))) Play_.stop();
     send({ c: "rec_delete_all", channel: ch });
   });
